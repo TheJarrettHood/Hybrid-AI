@@ -4,7 +4,7 @@
     - Hard 16 GB+ dedicated GPU VRAM gate (accurate 64-bit detection).
     - Preserves chosen local models:
         Tier 1: Qwen3.5 4B (local-swarm, 48K ctx shared by 4 scouts)
-        Tier 2: Ternary Bonsai 2 27B Q2_0 (local-coder, 16K VRAM-safe default)
+        Tier 2: Ternary Bonsai 2.5 27B Q2_0 (local-coder, 16K VRAM-safe default)
     - Supports Gemini Pro OR Claude as Tier 3 Overseer.
     - Non-blocking LM Studio Bionic warning (informs user to edit settings in standard LM Studio).
     - Tests both local models (answers, tool use, GPU memory) before connecting them.
@@ -629,7 +629,7 @@ try {
     Write-Host "  HybridAI lets three AIs share your coding work:" -ForegroundColor White
     Write-Host "    Main AI  Gemini or Claude (online). Plans the work and checks the results." -ForegroundColor White
     Write-Host "    Scouts   Qwen3.5 4B (on your PC). Up to 4 at once, searching and reading your code." -ForegroundColor White
-    Write-Host "    Coder    Ternary Bonsai 2 27B (on your PC). Makes small, well-defined edits." -ForegroundColor White
+    Write-Host "    Coder    Ternary Bonsai 2.5 27B (on your PC). Makes small, well-defined edits." -ForegroundColor White
     Write-Host "  The local models do the bulky work, so you use less of your Gemini or Claude limit." -ForegroundColor Gray
     Write-Host ""
     Write-Host "  What setup will do:" -ForegroundColor White
@@ -676,7 +676,7 @@ try {
         Write-Host "============================================================================" -ForegroundColor Red
         Write-Host "  HybridAI keeps two AI models in graphics memory at the same time:" -ForegroundColor White
         Write-Host "    Scouts (Qwen3.5 4B)             about 4 GB" -ForegroundColor White
-        Write-Host "    Coder (Ternary Bonsai 2 27B)    about 8 GB" -ForegroundColor White
+        Write-Host "    Coder (Ternary Bonsai 2.5 27B)    about 8 GB" -ForegroundColor White
         Write-Host "    Windows and your open apps      about 2 GB" -ForegroundColor White
         Write-Host "  With less than 16 GB they would not fit, and would run too slowly to be useful." -ForegroundColor White
         Write-Host ""
@@ -895,17 +895,17 @@ try {
         }
     }
 
-    $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2 27B)" -Pattern "bonsai.*2\.?5|bonsai.*27b"
+    $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2.5 27B)" -Pattern "bonsai.*2\.5"
     while ([string]::IsNullOrWhiteSpace($coderKey)) {
-        Write-Info "Downloading the coder model, Ternary Bonsai 2 27B (about 8 GB). Dots mean it is still working..."
-        $null = Invoke-LmsQuiet -Arguments @("get", "https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf@Q2_0", "-y") -LogPrefix "lms-get-coder" -TimeoutSeconds 900 -ShowDots
+        Write-Info "Downloading the coder model, Ternary Bonsai 2.5 27B (about 8 GB). Dots mean it is still working..."
+        $null = Invoke-LmsQuiet -Arguments @("get", "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF@Q2_0", "-y") -LogPrefix "lms-get-coder" -TimeoutSeconds 900 -ShowDots
         $downloaded = Get-LmsModelList
-        $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2 27B)" -Pattern "bonsai.*2\.?5|bonsai.*27b"
+        $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2.5 27B)" -Pattern "bonsai.*2\.5"
         if ([string]::IsNullOrWhiteSpace($coderKey)) {
             Write-Host ""
             Write-Warn "The automatic download did not finish, so please download it yourself."
-            Write-Host "  In LM Studio, open the Discover tab (magnifying glass) and search for 'Ternary Bonsai 2 27B'." -ForegroundColor Yellow
-            Write-Host "  Download the Q2_0 version." -ForegroundColor Yellow
+            Write-Host "  In LM Studio, open the Discover tab (magnifying glass) and search for 'Ternary Bonsai 2.5 27B'." -ForegroundColor Yellow
+            Write-Host "  Download the Q2_0 version (not PQ2_0, PTQ1_0 or any marked mtp)." -ForegroundColor Yellow
             Write-Host "  (Advanced: to run the coder in your own PrismML llama-server on port 1235, type PLANB instead.)" -ForegroundColor DarkGray
             $ans = Read-Host "Press [Enter] when the download has finished"
             if ($ans -match "^(?i)planb") {

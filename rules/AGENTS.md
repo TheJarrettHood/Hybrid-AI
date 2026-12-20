@@ -30,7 +30,7 @@ types, you check.
 - **Scout** (`lmstudio/local-swarm`, Qwen3.5 4B): fast, up to 4 at once, about 16K tokens of
   context each. Reliable at finding and quoting. NOT reliable at judging: it has reported bugs
   that were not there.
-- **Coder** (`lmstudio/local-coder`, Ternary Bonsai 2 27B): slower and careful, 16K context.
+- **Coder** (`lmstudio/local-coder`, Ternary Bonsai 2.5 27B): slower and careful, 16K context.
   ONE job at a time, whether coding or reviewing.
 
 **In T3 Code**, call `delegate_task` with
@@ -39,7 +39,7 @@ types, you check.
 - If you must list models first, call `orchestrator_capabilities` with `search: "lmstudio"`. The
   full list is long.
 - If the `local-` names are missing, use `lmstudio/qwen3.5-4b` and
-  `lmstudio/ternary-bonsai-2-27b`. On Plan B the coder is `bonsai-standalone/local-coder`.
+  `lmstudio/ternary-bonsai-2.5-27b`. On Plan B the coder is `bonsai-standalone/local-coder`.
 - Use `mode: "wait"` for one quick scout, otherwise `async`. Do not poll.
 - Give the coder `isolation: "worktree"` when the repo is in Git and the work it needs is
   committed. Uncommitted edits are not copied to a worktree.

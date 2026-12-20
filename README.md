@@ -7,7 +7,7 @@ Automated Windows 11 setup, global AI policy sync, and single-menu control panel
 ## Architecture (Models Preserved)
 
 * **Tier 1 - Local Swarm (`local-swarm`):** `Qwen3.5 4B` (48K context shared by 4 scouts, up to 16K each, 8-bit cache, thinking off) - fast read-only search, large-file reads, log/test triage.
-* **Tier 2 - Local Coder (`local-coder`):** `Ternary Bonsai 2 27B (Q2_0)` (16K context, 1 worker, 8-bit cache, thinking capped at 3,072 tokens) - scoped edits, boilerplate, refactors, first-pass diff review. *(Includes Plan B for standalone PrismML `llama-server` on `:1235` or fallback models.)*
+* **Tier 2 - Local Coder (`local-coder`):** `Ternary Bonsai 2.5 27B (Q2_0)` (16K context, 1 worker, 8-bit cache, thinking capped at 3,072 tokens) - scoped edits, boilerplate, refactors, first-pass diff review. *(Includes Plan B for standalone PrismML `llama-server` on `:1235` or fallback models.)*
 * **Tier 3 - Frontier Overseer:** Choose **Gemini Pro** (Google Antigravity) **OR** **Claude** (Anthropic / Claude Code) via **T3 Code**.
 * **Vision off on 16 GB cards:** setup offers to rename the two models' `mmproj` (image-reading) files to `.disabled`. This frees about 2.3 GB, so both models fit in fast GPU memory. Remove `.disabled` from the names to turn vision back on.
 * **GPU memory on a 16 GB card:** about 14.3 GB with both models loaded and a normal desktop open. Slowdowns start near 14.9 GB, so close games and other GPU-heavy apps while the stack is running.
