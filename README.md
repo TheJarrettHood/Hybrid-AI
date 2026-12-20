@@ -32,12 +32,3 @@ You do **not** have to copy rule files into every coding project:
 * **Global Claude Rules:** `%USERPROFILE%\.claude\CLAUDE.md`
 * **Global OpenCode Rules & 4 Subagents:** `%USERPROFILE%\.config\opencode\AGENTS.md` and `agents\*.md`
 * **Global Gitignore:** `%USERPROFILE%\.gitignore_global` (automatically ignores `.ai/` in every Git repo)
-
-### Keeping This Installer & Rules in the Same Repo
-
-`scripts/sync-ai-rules.ps1` **only** reads from `rules/` and `agents/` when syncing updates from `https://github.com/TheJarrettHood/Hybrid-AI`. Keeping the installer (`CLICK_HERE_TO_INSTALL.bat`, `scripts/`, `templates/`, `README.md`) in the same GitHub repository **never** breaks or pollutes global AI policies.
-
-### Publishing / Updating the GitHub Repo (Repo Owner)
-
-1. Double-click **`Publish-To-GitHub.bat`** once to create the public `TheJarrettHood/Hybrid-AI` repository and push everything.
-2. Anytime you edit `rules/AGENTS.md` or `agents/*.md` on GitHub later, every PC running **HybridAI** pulls the updated rules automatically when clicking **[1] Start AI Stack** (or **[5] Sync AI Rules from GitHub Now**) in the Desktop Control Panel.
