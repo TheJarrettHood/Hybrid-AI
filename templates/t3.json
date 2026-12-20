@@ -1,0 +1,19 @@
+{
+  "worktree": {
+    "copyFiles": [
+      ".env",
+      ".env.local"
+    ],
+    "onCreate": "powershell -NoProfile -Command \"if (Test-Path ..\\.env) { Copy-Item ..\\.env .env -Force }; if ((Test-Path package.json) -and -not (Test-Path node_modules)) { if (Test-Path ..\\node_modules) { cmd /c mklink /J node_modules ..\\node_modules | Out-Null } }; if ((Test-Path pyproject.toml) -and -not (Test-Path .venv)) { if (Test-Path ..\\.venv) { cmd /c mklink /J .venv ..\\.venv | Out-Null } }\""
+  },
+  "commands": [
+    {
+      "name": "Compact Diff",
+      "command": "git diff -U1 --stat && git diff -U1"
+    },
+    {
+      "name": "Update Repo Map",
+      "command": "powershell -NoProfile -Command \"$f = git ls-files | Select-Object -First 200; Set-Content -Path REPO_MAP.md -Value (@('# Repository Map', '', '---') + $f) -Encoding UTF8\""
+    }
+  ]
+}
