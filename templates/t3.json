@@ -1,19 +1,22 @@
 {
-  "worktree": {
-    "copyFiles": [
-      ".env",
-      ".env.local"
-    ],
-    "onCreate": "powershell -NoProfile -Command \"if (Test-Path ..\\.env) { Copy-Item ..\\.env .env -Force }; if ((Test-Path package.json) -and -not (Test-Path node_modules)) { if (Test-Path ..\\node_modules) { cmd /c mklink /J node_modules ..\\node_modules | Out-Null } }; if ((Test-Path pyproject.toml) -and -not (Test-Path .venv)) { if (Test-Path ..\\.venv) { cmd /c mklink /J .venv ..\\.venv | Out-Null } }\""
-  },
-  "commands": [
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Setup Worktree",
+      "command": "powershell -NoProfile -Command \"Get-ChildItem -Path (Join-Path ([Environment]::GetEnvironmentVariable('T3CODE_PROJECT_ROOT')) '*') -Include .env,.env.local -File -Force | Copy-Item -Destination . -Force; if (Test-Path pnpm-lock.yaml) { pnpm install --frozen-lockfile } elseif (Test-Path yarn.lock) { yarn install } elseif (Test-Path package-lock.json) { npm ci }; if (Test-Path uv.lock) { uv sync }\"",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
     {
       "name": "Compact Diff",
-      "command": "git diff -U1 --stat && git diff -U1"
+      "command": "git diff -U1 --stat --patch",
+      "icon": "lint"
     },
     {
       "name": "Update Repo Map",
-      "command": "powershell -NoProfile -Command \"$f = git ls-files | Select-Object -First 200; Set-Content -Path REPO_MAP.md -Value (@('# Repository Map', '', '---') + $f) -Encoding UTF8\""
+      "command": "powershell -NoProfile -Command \"@('# Repository Map', '', '---') + @(git ls-files | Select-Object -First 200) | Set-Content -Path REPO_MAP.md -Encoding UTF8\"",
+      "icon": "build"
     }
   ]
 }

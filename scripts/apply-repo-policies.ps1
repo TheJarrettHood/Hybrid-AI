@@ -3,8 +3,8 @@
     Optional per-project optimizer for heavy repositories.
     NOTE: Global AI rules (AGENTS.md / CLAUDE.md) and .ai/ gitignore ALREADY
     apply automatically to every project on this PC.
-    This helper adds a pre-built REPO_MAP.md and t3.json (worktree .env copy +
-    node_modules/.venv junction + Compact Diff / Update Repo Map commands) to a
+    This helper adds a pre-built REPO_MAP.md and t3.json (a worktree setup script that
+    copies .env files and installs dependencies + Compact Diff / Update Repo Map) to a
     specific repository if desired.
 #>
 param(
@@ -126,33 +126,55 @@ $t3JsonPath = Join-Path $RepoPath "t3.json"
 $stackHome = Join-Path $env:USERPROFILE "HybridAIStack"
 $templateT3Candidates = @(
     (Join-Path $stackHome "rules-repo\templates\t3.json"),
-    (Join-Path $stackHome "bundled-defaults\templates\t3.json")
+    (Join-Path $stackHome "bundled-defaults\templates\t3.json"),
+    (Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) "templates\t3.json")
 )
-$templateSrc = ($templateT3Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
 
-if ($templateSrc) {
-    $t3JsonContent = Get-Content $templateSrc -Raw
-} else {
-    $t3Config = [ordered]@{
-        worktree = [ordered]@{
-            copyFiles = @(".env", ".env.local")
-            onCreate  = 'powershell -NoProfile -Command "if (Test-Path ..\.env) { Copy-Item ..\.env .env -Force }; if ((Test-Path package.json) -and -not (Test-Path node_modules)) { if (Test-Path ..\node_modules) { cmd /c mklink /J node_modules ..\node_modules | Out-Null } }; if ((Test-Path pyproject.toml) -and -not (Test-Path .venv)) { if (Test-Path ..\.venv) { cmd /c mklink /J .venv ..\.venv | Out-Null } }"'
-        }
-        commands = @(
-            [ordered]@{ name = "Compact Diff"; command = "git diff -U1 --stat && git diff -U1" },
-            [ordered]@{ name = "Update Repo Map"; command = 'powershell -NoProfile -Command "$f = git ls-files | Select-Object -First 200; Set-Content -Path REPO_MAP.md -Value (@(''# Repository Map'', '''', ''---'') + $f) -Encoding UTF8"' }
-        )
-    }
-    $t3JsonContent = $t3Config | ConvertTo-Json -Depth 6
+function Read-JsonFile {
+    param([string]$Path)
+    try { return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json) } catch { return $null }
 }
 
+# Skip templates in the old worktree/commands format, which T3 Code ignores
+$template = $null
+foreach ($candidate in $templateT3Candidates) {
+    if (Test-Path $candidate) {
+        $parsed = Read-JsonFile $candidate
+        if ($parsed -and $parsed.scripts) { $template = $parsed; break }
+    }
+}
+if (-not $template) {
+    Write-Host "  [FAIL] No usable t3.json template found. Re-run setup." -ForegroundColor Red
+    exit 1
+}
+
+$result = $template
 if (Test-Path $t3JsonPath) {
+    $existing = Read-JsonFile $t3JsonPath
+    if (-not $existing) {
+        Write-Host "  [FAIL] The existing t3.json is not valid JSON, so it was left unchanged. Fix it and try again." -ForegroundColor Red
+        exit 1
+    }
     $backupT3 = "$t3JsonPath.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     Copy-Item $t3JsonPath $backupT3 -Force
     Write-Host "  [INFO] Backed up existing t3.json -> $(Split-Path -Leaf $backupT3)" -ForegroundColor DarkGray
+
+    # Keep the project's own settings and scripts; only add HybridAI scripts that are missing
+    foreach ($oldKey in @("worktree", "commands")) { $existing.PSObject.Properties.Remove($oldKey) }
+    $scripts = @($existing.scripts | Where-Object { $_ })
+    $names = @($scripts | ForEach-Object { $_.name })
+    $hasSetup = @($scripts | Where-Object { $_.runOnWorktreeCreate }).Count -gt 0
+    foreach ($s in $template.scripts) {
+        if ($names -contains $s.name) { continue }
+        if ($s.runOnWorktreeCreate -and $hasSetup) { continue }
+        $scripts += $s
+    }
+    $existing | Add-Member -NotePropertyName "scripts" -NotePropertyValue $scripts -Force
+    $result = $existing
 }
-Write-Utf8NoBom -Path $t3JsonPath -Content $t3JsonContent
-Write-Host "  [OK] Wrote t3.json (worktree .env copy, dependency junction, Compact Diff, Update Repo Map)" -ForegroundColor Green
+Write-Utf8NoBom -Path $t3JsonPath -Content ($result | ConvertTo-Json -Depth 10)
+Write-Host "  [OK] Wrote t3.json (Setup Worktree, Compact Diff, Update Repo Map)" -ForegroundColor Green
+Write-Host "  [INFO] Commit t3.json so new worktrees can use it." -ForegroundColor DarkGray
 
 Write-Host ""
 Write-Host "[DONE] Repository optimized." -ForegroundColor Green

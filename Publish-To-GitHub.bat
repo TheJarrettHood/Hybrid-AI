@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title HybridAI v0.4.0 - Publish to GitHub (TheJarrettHood/Hybrid-AI)
+title HybridAI v0.4.1 - Publish to GitHub (TheJarrettHood/Hybrid-AI)
 
 echo ============================================================================
-echo   PUBLISH HybridAI v0.4.0 ^& GLOBAL AI RULES TO GITHUB
+echo   PUBLISH HybridAI v0.4.1 ^& GLOBAL AI RULES TO GITHUB
 echo   Target Repo: https://github.com/TheJarrettHood/Hybrid-AI (Public)
 echo ============================================================================
 echo.

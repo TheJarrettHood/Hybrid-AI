@@ -157,15 +157,15 @@ function Report-Check {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  HYBRIDAI - HEALTH, VRAM & GLOBAL POLICY DIAGNOSTICS" -ForegroundColor Cyan
-Write-Host "  Tier 3 Overseer: $overseer" -ForegroundColor Cyan
+Write-Host "  HYBRIDAI HEALTH CHECK" -ForegroundColor Cyan
+Write-Host "  OK = fine   WARN = worth a look   FAIL = needs fixing" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 $bionicProc = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
     $_.ProcessName -match "bionic" -or $_.MainWindowTitle -match "LM Studio Bionic"
 })
 if ($bionicProc.Count -gt 0) {
-    Report-Check "WARN" "LM Studio Bionic Active" "Allowed to run, but change GPU/Server/Load settings inside STANDARD LM Studio."
+    Report-Check "WARN" "LM Studio Bionic is open" "That is fine, but change settings in the regular LM Studio app."
 }
 
 $cliList = @(
@@ -182,10 +182,10 @@ foreach ($tool in $cliList) {
     if (Get-Command $tool.Cmd -ErrorAction SilentlyContinue) {
         $res = Invoke-NativeSafe -FilePath $tool.Cmd -Arguments @($tool.Flag)
         $ver = if ($res.Output.Count -gt 0) { $res.Output[0] } else { "installed" }
-        Report-Check "OK" ("CLI: " + $tool.Name) "$ver"
+        Report-Check "OK" ("App: " + $tool.Name) "$ver"
     } else {
         $sev = if ($tool.Name -eq "claude") { "WARN" } else { "FAIL" }
-        Report-Check $sev ("CLI: " + $tool.Name) "Not found on PATH"
+        Report-Check $sev ("App: " + $tool.Name) "Not installed, or Windows cannot find it"
     }
 }
 
@@ -197,19 +197,19 @@ if ($RunClaudeDoctor -and (Get-Command claude -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host ""
-Write-Host "--- GPU & VRAM Telemetry ---" -ForegroundColor Cyan
+Write-Host "--- Graphics memory ---" -ForegroundColor Cyan
 $gpus = @(Get-AccurateGpuInventory)
 $discrete16 = @($gpus | Where-Object { $_.VramGB -ge 15.0 })
 $hasIGpu    = @($gpus | Where-Object { $_.VramGB -lt 6.0 -and $_.Name -match "Intel|Radeon\(TM\) Graphics|UHD|Iris" }).Count -gt 0
 
 foreach ($g in $gpus) {
-    Report-Check "OK" "GPU Adapter" "$($g.Name) | $($g.VramGB) GB VRAM (Driver: $($g.DriverVersion))"
+    Report-Check "OK" "Graphics card" "$($g.Name), $($g.VramGB) GB (driver $($g.DriverVersion))"
 }
 if ($discrete16.Count -eq 0) {
-    Report-Check "FAIL" "16 GB+ GPU Gate" "No GPU with >= 16 GB dedicated VRAM detected."
+    Report-Check "FAIL" "Graphics card size" "No card with 16 GB of memory was found. Both models will not fit."
 }
 if ($discrete16.Count -gt 0 -and $hasIGpu) {
-    Report-Check "WARN" "Dual-GPU Rig Detected" "iGPU present alongside $($discrete16[0].Name). Ensure standard LM Studio targets ONLY discrete GPU."
+    Report-Check "WARN" "Two graphics chips" "In LM Studio's Hardware settings, make sure only $($discrete16[0].Name) is on."
 }
 
 try {
@@ -218,75 +218,91 @@ try {
     $maxDedGB = [math]::Round((($dedSamples | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
     $maxShrGB = [math]::Round((($shrSamples | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
     if ($maxDedGB -gt 14.5) {
-        Report-Check "WARN" "Dedicated VRAM Used" "$maxDedGB GB (close to 16 GB ceiling - keep coder ctx at 16384)"
+        Report-Check "WARN" "Graphics memory used" "$maxDedGB GB. Nearly full: close heavy apps to avoid slowdowns."
     } else {
-        Report-Check "OK" "Dedicated VRAM Used" "$maxDedGB GB"
+        Report-Check "OK" "Graphics memory used" "$maxDedGB GB"
     }
     if ($maxShrGB -gt 1.5) {
-        Report-Check "WARN" "Shared GPU Memory" "$maxShrGB GB (elevated - lower coder ctx to 16384 & ensure KV Quant is ON)"
+        Report-Check "WARN" "Slower shared memory" "$maxShrGB GB. Graphics memory is full, so models run slowly. Close heavy apps, then choose Stop and Start."
     } else {
-        Report-Check "OK" "Shared GPU Memory" "$maxShrGB GB"
+        Report-Check "OK" "Slower shared memory" "$maxShrGB GB (a little is normal)"
     }
 } catch {
-    Report-Check "WARN" "VRAM Counters" "Windows GPU perf counters unavailable; inspect Task Manager -> Performance -> GPU."
+    Report-Check "WARN" "Graphics memory used" "Windows did not report it. Look in Task Manager, Performance, GPU."
 }
 
 Write-Host ""
-Write-Host "--- Local Inference Endpoints ---" -ForegroundColor Cyan
+Write-Host "--- Local models ---" -ForegroundColor Cyan
 $loadedIds = @()
 try {
     $modelsResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/models" -TimeoutSec 5
     $loadedIds = @($modelsResp.data | ForEach-Object { $_.id })
-    Report-Check "OK" "LM Studio API :$lmPort" "Online ($($loadedIds.Count) model(s) exposed)"
+    Report-Check "OK" "LM Studio server" "Running (port $lmPort)"
 } catch {
-    Report-Check "FAIL" "LM Studio API :$lmPort" "Unreachable. Select [1] Start AI Stack in the HybridAI Control Panel"
+    Report-Check "FAIL" "LM Studio server" "Not running. Choose [1] Start AI Stack in the Control Panel."
 }
 
 if ($loadedIds -contains "local-swarm") {
-    Report-Check "OK" "Identifier: local-swarm" "Resident and matched exactly"
+    Report-Check "OK" "Scouts (local-swarm)" "Loaded"
 } else {
-    Report-Check "FAIL" "Identifier: local-swarm" "NOT loaded under alias 'local-swarm' (found: $($loadedIds -join ', '))"
+    Report-Check "FAIL" "Scouts (local-swarm)" "Not loaded. Choose [1] Start AI Stack in the Control Panel."
 }
 
 if ($coderMode -eq "lmstudio") {
     if ($loadedIds -contains "local-coder") {
-        Report-Check "OK" "Identifier: local-coder" "Resident and matched exactly"
+        Report-Check "OK" "Coder (local-coder)" "Loaded"
     } else {
-        Report-Check "FAIL" "Identifier: local-coder" "NOT loaded under alias 'local-coder' (found: $($loadedIds -join ', '))"
+        Report-Check "FAIL" "Coder (local-coder)" "Not loaded. Choose [1] Start AI Stack in the Control Panel."
     }
 } else {
     try {
         $coderResp = Invoke-RestMethod -Uri "http://127.0.0.1:$coderPort/v1/models" -TimeoutSec 5
-        Report-Check "OK" "Standalone Coder :$coderPort" "Online ($($coderResp.data.Count) model(s))"
+        Report-Check "OK" "Coder (own server)" "Running (port $coderPort)"
     } catch {
-        Report-Check "FAIL" "Standalone Coder :$coderPort" "Unreachable on port $coderPort"
+        Report-Check "FAIL" "Coder (own server)" "Not answering on port $coderPort. Start your llama-server."
     }
 }
 
 Write-Host ""
-Write-Host "--- Global AI Policies & OpenCode 2 ---" -ForegroundColor Cyan
+Write-Host "--- AI rules and OpenCode ---" -ForegroundColor Cyan
 $policyChecks = @(
-    @{ Label = "Global Gemini Rules";   Path = (Join-Path $env:USERPROFILE ".gemini\AGENTS.md") },
-    @{ Label = "Global Claude Rules";   Path = (Join-Path $env:USERPROFILE ".claude\CLAUDE.md") },
-    @{ Label = "Global OpenCode Rules"; Path = (Join-Path $env:USERPROFILE ".config\opencode\AGENTS.md") },
-    @{ Label = "Global Gitignore";      Path = (Join-Path $env:USERPROFILE ".gitignore_global") },
-    @{ Label = "opencode.jsonc";        Path = (Join-Path $env:USERPROFILE ".config\opencode\opencode.jsonc") }
+    @{ Label = "Rules for Gemini";   Path = (Join-Path $env:USERPROFILE ".gemini\AGENTS.md") },
+    @{ Label = "Rules for Claude";   Path = (Join-Path $env:USERPROFILE ".claude\CLAUDE.md") },
+    @{ Label = "Rules for OpenCode"; Path = (Join-Path $env:USERPROFILE ".config\opencode\AGENTS.md") },
+    @{ Label = "OpenCode settings";        Path = (Join-Path $env:USERPROFILE ".config\opencode\opencode.jsonc") }
 )
 foreach ($pc in $policyChecks) {
     if (Test-Path $pc.Path) {
         Report-Check "OK" $pc.Label $pc.Path
     } else {
-        Report-Check "FAIL" $pc.Label "Missing at $($pc.Path)"
+        Report-Check "FAIL" $pc.Label "Missing: $($pc.Path). Run setup again."
     }
+}
+
+$ocRulesPath = Join-Path $env:USERPROFILE ".config\opencode\AGENTS.md"
+if ((Test-Path $ocRulesPath) -and ((Get-Content $ocRulesPath -Raw) -match "Hybrid AI Orchestration & Quota")) {
+    Report-Check "WARN" "Rules for OpenCode" "Out of date, which slows the local models. Choose [5] Sync AI Rules in the Control Panel."
+}
+
+$ignored = Invoke-NativeSafe -FilePath "git" -Arguments @("config", "--global", "--path", "core.excludesfile")
+$ignorePath = [string]($ignored.Output | Select-Object -First 1)
+if ([string]::IsNullOrWhiteSpace($ignorePath)) {
+    $configHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE ".config" }
+    $ignorePath = Join-Path $configHome "git\ignore"
+}
+if ((Test-Path $ignorePath) -and ((Get-Content $ignorePath -Raw) -match "(?m)^\s*\.ai/?\s*$")) {
+    Report-Check "OK" "Git ignores .ai folders" $ignorePath
+} else {
+    Report-Check "FAIL" "Git ignores .ai folders" "Not set in $ignorePath. Choose [5] Sync AI Rules in the Control Panel."
 }
 
 $ocRoot = Join-Path $env:USERPROFILE ".config\opencode"
 foreach ($agentFile in @("swarm-scout.md", "test-triage.md", "local-coder.md", "diff-reviewer.md")) {
     $p = Join-Path $ocRoot "agents\$agentFile"
     if (Test-Path $p) {
-        Report-Check "OK" "Subagent: $agentFile" "Present"
+        Report-Check "OK" "Helper: $($agentFile -replace '\.md$', '')" "Installed"
     } else {
-        Report-Check "FAIL" "Subagent: $agentFile" "Missing at $p"
+        Report-Check "FAIL" "Helper: $($agentFile -replace '\.md$', '')" "Missing. Choose [5] Sync AI Rules in the Control Panel."
     }
 }
 
@@ -294,23 +310,26 @@ $lastSyncFile = Join-Path $stackHome "last-sync.json"
 if (Test-Path $lastSyncFile) {
     try {
         $sm = Get-Content $lastSyncFile -Raw | ConvertFrom-Json
-        Report-Check "OK" "Last Rules Sync" "$($sm.source) at $($sm.lastSyncUtc)"
+        Report-Check "OK" "Rules last updated" "$($sm.lastSyncUtc) from $($sm.source)"
     } catch { }
 }
 
 if (Get-Command opencode -ErrorAction SilentlyContinue) {
     $ocRes = Invoke-NativeSafe -FilePath "opencode" -Arguments @("models")
-    $ocModels = ($ocRes.Output -join "`n")
-    if ($ocModels -match "local-swarm") {
-        Report-Check "OK" "opencode models" "Discovers local-swarm"
-    } else {
-        Report-Check "WARN" "opencode models" "Did not see 'local-swarm' in opencode models output"
+    $ocModels = @($ocRes.Output | ForEach-Object { $_.Trim() })
+    $coderRef = if ($coderMode -eq "lmstudio") { "lmstudio/local-coder" } else { "bonsai-standalone/local-coder" }
+    foreach ($ref in @("lmstudio/local-swarm", $coderRef)) {
+        if ($ocModels -contains $ref) {
+            Report-Check "OK" "OpenCode can use" $ref
+        } else {
+            Report-Check "FAIL" "OpenCode can use" "$ref is missing, so that model cannot be used. Run setup again."
+        }
     }
 }
 
 if ($LivePing) {
     Write-Host ""
-    Write-Host "--- Live Inference & Tool-Calling Ping (Reasoning-Safe 1024-Token Cap) ---" -ForegroundColor Cyan
+    Write-Host "--- Asking each model a question (can take a minute) ---" -ForegroundColor Cyan
 
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -323,9 +342,9 @@ if ($LivePing) {
         $r1 = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body1 -TimeoutSec 60
         $sw.Stop()
         $txt1 = if ($r1.choices[0].message.content) { ($r1.choices[0].message.content).Trim() } else { "<empty>" }
-        Report-Check "OK" "LivePing: local-swarm" ("{0} ms | reply: {1}" -f $sw.ElapsedMilliseconds, $txt1)
+        Report-Check "OK" "Scouts answer" ("{0:N1} seconds: {1}" -f $sw.Elapsed.TotalSeconds, $txt1)
     } catch {
-        Report-Check "FAIL" "LivePing: local-swarm" $_.Exception.Message
+        Report-Check "FAIL" "Scouts answer" $_.Exception.Message
     }
 
     $coderUrl = if ($coderMode -eq "lmstudio") { "http://127.0.0.1:$lmPort/v1/chat/completions" } else { "http://127.0.0.1:$coderPort/v1/chat/completions" }
@@ -334,7 +353,7 @@ if ($LivePing) {
         $body2 = @{
             model       = "local-coder"
             temperature = 0.0
-            max_tokens  = 1024
+            max_tokens  = 4096
             messages    = @(
                 @{ role = "system"; content = "You are a concise coding assistant. Call the read_file tool immediately without lengthy reasoning." },
                 @{ role = "user"; content = "Inspect lines 1 to 20 of src/app.ts using the read_file tool." }
@@ -365,21 +384,21 @@ if ($LivePing) {
         $msg2 = $choice2.message
         if ($msg2.tool_calls -and $msg2.tool_calls.Count -gt 0) {
             $tc = $msg2.tool_calls[0].function
-            Report-Check "OK" "LivePing: local-coder tool" ("{0} ms | called {1}({2})" -f $sw2.ElapsedMilliseconds, $tc.name, $tc.arguments)
+            Report-Check "OK" "Coder can use tools" ("Yes ({0:N1} seconds)" -f $sw2.Elapsed.TotalSeconds)
         } elseif ($choice2.finish_reason -eq "length") {
-            Report-Check "WARN" "LivePing: local-coder tool" ("{0} ms | hit max_tokens during reasoning; set Reasoning Effort = Low in LM Studio Inference tab." -f $sw2.ElapsedMilliseconds)
+            Report-Check "WARN" "Coder can use tools" "It ran out of room while thinking. In LM Studio's Inference tab, set its reasoning token budget to 3072."
         } else {
             $snippet = if ($msg2.content) { $msg2.content.Substring(0, [Math]::Min(80, $msg2.content.Length)) } else { "<empty>" }
-            Report-Check "WARN" "LivePing: local-coder tool" ("{0} ms | returned text instead of tool_call: {1}" -f $sw2.ElapsedMilliseconds, $snippet)
+            Report-Check "WARN" "Coder can use tools" ("It answered with text instead: {0}" -f $snippet)
         }
     } catch {
-        Report-Check "FAIL" "LivePing: local-coder tool" $_.Exception.Message
+        Report-Check "FAIL" "Coder can use tools" $_.Exception.Message
     }
 }
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host ("  SUMMARY: {0} OK  |  {1} WARN  |  {2} FAIL" -f $passCount, $warnCount, $failCount) -ForegroundColor White
+Write-Host ("  RESULT: {0} OK, {1} worth a look, {2} to fix" -f $passCount, $warnCount, $failCount) -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor Cyan
 
 if ($failCount -gt 0) { exit 1 } else { exit 0 }

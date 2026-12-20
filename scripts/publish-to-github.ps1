@@ -7,21 +7,15 @@
 $ErrorActionPreference = "Stop"
 
 function Invoke-NativeSafe {
-    param([string]$FilePath, [string[]]$Arguments = @(), [switch]$StreamOutput)
+    param([string]$FilePath, [string[]]$Arguments = @())
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        if ($StreamOutput) {
-            & $FilePath @Arguments
-            $code = $LASTEXITCODE
-            return [PSCustomObject]@{ ExitCode = $code; Output = @() }
-        } else {
-            $out = & $FilePath @Arguments 2>&1
-            $code = $LASTEXITCODE
-            return [PSCustomObject]@{
-                ExitCode = $code
-                Output   = @($out | ForEach-Object { $_.ToString() })
-            }
+        $out = & $FilePath @Arguments 2>&1
+        $code = $LASTEXITCODE
+        return [PSCustomObject]@{
+            ExitCode = $code
+            Output   = @($out | ForEach-Object { $_.ToString() })
         }
     } finally {
         $ErrorActionPreference = $prevPref
@@ -64,8 +58,9 @@ if ($authCheck.ExitCode -ne 0) {
     Write-Host ""
     Write-Host ">>> ACTION NEEDED: SIGN INTO GITHUB (TheJarrettHood) <<<" -ForegroundColor Magenta
     Write-Host "A GitHub login prompt will start below (pick GitHub.com -> HTTPS -> Login with web browser)." -ForegroundColor Yellow
-    $loginRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web") -StreamOutput
-    if ($loginRes.ExitCode -ne 0) {
+    # Called directly: capturing the output would hide the login prompts
+    & gh auth login --hostname github.com --git-protocol https --web
+    if ($LASTEXITCODE -ne 0) {
         Write-Host "[FAIL] GitHub authentication did not complete." -ForegroundColor Red
         exit 1
     }
@@ -84,37 +79,64 @@ if ([string]::IsNullOrWhiteSpace($gEmail)) {
 
 Push-Location $repoDir
 try {
+    $repoUrl = "https://github.com/TheJarrettHood/Hybrid-AI.git"
+    $repoExists = (Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "view", "TheJarrettHood/Hybrid-AI")).ExitCode -eq 0
+
     if (-not (Test-Path (Join-Path $repoDir ".git"))) {
         Write-Host "[INFO] Initializing local Git repository..." -ForegroundColor Gray
         $null = Invoke-NativeSafe "git" @("init", "-b", "main")
+        if ($repoExists) {
+            # A freshly extracted folder has no history. Start from GitHub's, or the push is rejected.
+            $null = Invoke-NativeSafe "git" @("remote", "add", "origin", $repoUrl)
+            $fetchRes = Invoke-NativeSafe "git" @("fetch", "--quiet", "origin", "main")
+            $resetRes = Invoke-NativeSafe "git" @("reset", "--mixed", "--quiet", "origin/main")
+            if ($fetchRes.ExitCode -ne 0 -or $resetRes.ExitCode -ne 0) {
+                Remove-Item -LiteralPath (Join-Path $repoDir ".git") -Recurse -Force
+                Write-Host "[FAIL] Could not read the existing GitHub history. Check your connection and re-run." -ForegroundColor Red
+                exit 1
+            }
+        }
     }
 
     $null = Invoke-NativeSafe "git" @("add", "-A")
-    $statusRes = Invoke-NativeSafe "git" @("status", "--porcelain")
+    $statusRes = Invoke-NativeSafe "git" @("-c", "core.safecrlf=false", "status", "--short")
     if ($statusRes.Output.Count -gt 0) {
-        Write-Host "[INFO] Committing HybridAI v0.4.0 files..." -ForegroundColor Gray
-        $null = Invoke-NativeSafe "git" @("commit", "-m", "HybridAI v0.4.0: global rules, subagents, templates, and Windows installer") -StreamOutput
+        Write-Host "Changes to publish (M = changed, A = added, D = deleted from GitHub):" -ForegroundColor Yellow
+        foreach ($l in $statusRes.Output) { Write-Host "  $l" }
+        $ok = Read-Host "Publish these changes? This replaces GitHub's version of these files (y/N)"
+        if ($ok -notmatch "^(?i)y") {
+            Write-Host "[INFO] Nothing was published." -ForegroundColor Yellow
+            exit 1
+        }
+        $commitRes = Invoke-NativeSafe "git" @("commit", "--quiet", "-m", "HybridAI v0.4.1: global rules, subagents, templates, and Windows installer")
+        if ($commitRes.ExitCode -ne 0) {
+            Write-Host "[FAIL] Commit failed:" -ForegroundColor Red
+            foreach ($l in $commitRes.Output) { Write-Host "  $l" }
+            exit 1
+        }
     } else {
         Write-Host "[OK]   Working tree already committed." -ForegroundColor Green
     }
 
-    $viewRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "view", "TheJarrettHood/Hybrid-AI")
-    if ($viewRes.ExitCode -ne 0) {
+    if (-not $repoExists) {
         Write-Host "[INFO] Creating public GitHub repository TheJarrettHood/Hybrid-AI and pushing..." -ForegroundColor Yellow
-        $createRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "create", "TheJarrettHood/Hybrid-AI", "--public", "--source=.", "--remote=origin", "--push", "--description", "HybridAI: Automated 3-tier local + frontier coding stack installer and auto-synced global AI rules") -StreamOutput
+        $createRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "create", "TheJarrettHood/Hybrid-AI", "--public", "--source=.", "--remote=origin", "--push", "--description", "HybridAI: Automated 3-tier local + frontier coding stack installer and auto-synced global AI rules")
         if ($createRes.ExitCode -ne 0) {
-            Write-Host "[FAIL] Failed to create/push repo via gh." -ForegroundColor Red
+            Write-Host "[FAIL] Failed to create/push repo via gh:" -ForegroundColor Red
+            foreach ($l in $createRes.Output) { Write-Host "  $l" }
             exit 1
         }
     } else {
-        Write-Host "[INFO] Repository TheJarrettHood/Hybrid-AI already exists. Pushing latest changes..." -ForegroundColor Yellow
+        Write-Host "[INFO] Pushing to existing repository TheJarrettHood/Hybrid-AI..." -ForegroundColor Yellow
         $remRes = Invoke-NativeSafe "git" @("remote", "get-url", "origin")
         if ($remRes.ExitCode -ne 0) {
-            $null = Invoke-NativeSafe "git" @("remote", "add", "origin", "https://github.com/TheJarrettHood/Hybrid-AI.git")
+            $null = Invoke-NativeSafe "git" @("remote", "add", "origin", $repoUrl)
         }
-        $pushRes = Invoke-NativeSafe "git" @("push", "-u", "origin", "main") -StreamOutput
+        # Use the gh sign-in from above. Git's own helper would open a second sign-in window.
+        $pushRes = Invoke-NativeSafe "git" @("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "push", "-u", "origin", "main")
         if ($pushRes.ExitCode -ne 0) {
-            Write-Host "[WARN] Push returned exit code $($pushRes.ExitCode). Pull first if edits were made directly on GitHub." -ForegroundColor Yellow
+            Write-Host "[FAIL] Push failed. If GitHub has newer edits, run 'git pull' in this folder first." -ForegroundColor Red
+            foreach ($l in $pushRes.Output) { Write-Host "  $l" }
             exit 1
         }
     }

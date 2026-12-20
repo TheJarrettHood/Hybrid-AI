@@ -13,7 +13,7 @@ function Get-LiveStatus {
     $port      = 1234
     $overseer  = "Gemini"
     $gpuName   = "Unknown GPU"
-    $ver       = "0.4.0"
+    $ver       = "0.4.1"
     $coderMode = "lmstudio"
 
     if (Test-Path $stateFile) {
