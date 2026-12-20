@@ -120,7 +120,7 @@ try {
 
     if (-not $repoExists) {
         Write-Host "[INFO] Creating public GitHub repository TheJarrettHood/Hybrid-AI and pushing..." -ForegroundColor Yellow
-        $createRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "create", "TheJarrettHood/Hybrid-AI", "--public", "--source=.", "--remote=origin", "--push", "--description", "HybridAI: Automated 3-tier local + frontier coding stack installer and auto-synced global AI rules")
+        $createRes = Invoke-NativeSafe -FilePath "gh" -Arguments @("repo", "create", "TheJarrettHood/Hybrid-AI", "--public", "--source=.", "--remote=origin", "--push", "--description", "HybridAI: Automated 2-tier local scouts + frontier coding stack installer and auto-synced global AI rules")
         if ($createRes.ExitCode -ne 0) {
             Write-Host "[FAIL] Failed to create/push repo via gh:" -ForegroundColor Red
             foreach ($l in $createRes.Output) { Write-Host "  $l" }

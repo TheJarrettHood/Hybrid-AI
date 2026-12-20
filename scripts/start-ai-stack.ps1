@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-    Starts the HybridAI local stack:
-    1. Silently syncs latest global AI rules & subagents from GitHub (skips if offline)
+    Starts the HybridAI local scout stack:
+    1. Silently syncs latest global AI rules & scout helpers from GitHub (skips if offline)
     2. Starts standard LM Studio headless server on port 1234
-    3. Co-loads local-swarm and local-coder with saved context lengths & 60-min TTL
+    3. Ensures the Qwen3.5 4B scout model is warm (256K/4x64K on 16 GB+ GPUs)
 #>
 param(
     [int]$SwarmCtx = 0,
-    [int]$CoderCtx = 0,
     [int]$TtlSeconds = 3600,
     [switch]$SkipRuleSync
 )
@@ -74,8 +73,6 @@ function Invoke-LmsQuiet {
         if ($proc.HasExited) {
             $exitCode = $proc.ExitCode
         } else {
-            # 124 = timed out. "server start" may keep a background handle, so its callers
-            # ignore this code and probe the API instead.
             $exitCode = 124
             $timedOutMsg = "Timed out after $TimeoutSeconds seconds: lms $quotedArgs"
         }
@@ -94,7 +91,6 @@ function Invoke-LmsQuiet {
         }
     }
 
-    # Append raw details to a rolling debug log, then clean up temporary files when unlocked
     $debugLog = Join-Path $logsFolder "lms-debug.log"
     if ($rawLines.Count -gt 0) {
         try {
@@ -106,7 +102,6 @@ function Invoke-LmsQuiet {
         Remove-Item -Path $lf -Force -ErrorAction SilentlyContinue
     }
 
-    # Strip ANSI escape codes and filter out LM Studio internal daemon/authenticator gibberish
     $cleanLines = @()
     foreach ($line in $rawLines) {
         $s = ($line -replace '\x1b\[[0-9;?]*[A-Za-z]', '').Trim()
@@ -136,15 +131,14 @@ function Wait-LmsServer {
     return $false
 }
 
-$stackHome = Join-Path $env:USERPROFILE "HybridAIStack"
-$stateFile = Join-Path $stackHome "stack-state.json"
+$stackHome  = Join-Path $env:USERPROFILE "HybridAIStack"
+$stateFile  = Join-Path $stackHome "stack-state.json"
 $syncScript = Join-Path $stackHome "scripts\sync-ai-rules.ps1"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  STARTING HYBRIDAI CODING STACK (LOCAL GPU MODELS)" -ForegroundColor Cyan
+Write-Host "  STARTING HYBRIDAI SCOUT STACK (LOCAL GPU MODEL)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-# Non-blocking reminder if LM Studio Bionic is running
 $bionicProc = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
     $_.ProcessName -match "bionic" -or $_.MainWindowTitle -match "LM Studio Bionic"
 })
@@ -154,7 +148,7 @@ if ($bionicProc.Count -gt 0) {
 }
 
 if (-not $SkipRuleSync -and (Test-Path $syncScript)) {
-    Write-Host "[1/4] Syncing global AI rules from GitHub..." -ForegroundColor Yellow
+    Write-Host "[1/3] Syncing global AI rules from GitHub..." -ForegroundColor Yellow
     Invoke-ChildScript -Path $syncScript -Arguments @("-Quiet")
     if ($script:ChildExitCode -ne 0) {
         Write-Host "  [WARN] Rule sync failed; keeping the rules already installed." -ForegroundColor Yellow
@@ -180,63 +174,56 @@ if (-not (Test-Path $stateFile)) {
 
 $state = Get-Content $stateFile -Raw | ConvertFrom-Json
 $port = if ($state.lmStudioPort) { [int]$state.lmStudioPort } else { 1234 }
-$swarmKey = $state.swarmModelKey
-$coderKey = $state.coderModelKey
-$coderMode = if ($state.coderMode) { $state.coderMode } else { "lmstudio" }
-
-if ($SwarmCtx -le 0) { $SwarmCtx = if ($state.swarmCtx) { [int]$state.swarmCtx } else { 16384 } }
-if ($CoderCtx -le 0) { $CoderCtx = if ($state.coderCtx) { [int]$state.coderCtx } else { 16384 } }
+$swarmKey = if ($state.swarmModelKey) { $state.swarmModelKey } else { "qwen3.5-4b" }
+if ($SwarmCtx -le 0) { $SwarmCtx = if ($state.swarmCtx) { [int]$state.swarmCtx } else { 262144 } }
 if ($state.ttlSeconds -and -not $PSBoundParameters.ContainsKey("TtlSeconds")) {
     $TtlSeconds = [int]$state.ttlSeconds
 }
 
-Write-Host "[2/4] Ensuring LM Studio API server is running on 127.0.0.1:$port..." -ForegroundColor Yellow
+Write-Host "[2/3] Ensuring LM Studio API server is running on 127.0.0.1:$port..." -ForegroundColor Yellow
 $null = Invoke-LmsQuiet -Arguments @("server", "start", "--port", "$port") -LogPrefix "lms-server" -TimeoutSeconds 20
 if (-not (Wait-LmsServer -Port $port)) {
     Write-Host "  [FAIL] LM Studio API server is not answering on 127.0.0.1:$port. Open LM Studio and try again." -ForegroundColor Red
     exit 1
 }
 
-$resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/models" -TimeoutSec 5
-$loadedIds = @($resp.data | ForEach-Object { $_.id })
-
-# Load Tier 1: local-swarm
-Write-Host -NoNewline "[3/4] Loading Tier 1 (local-swarm: $swarmKey | ctx=$SwarmCtx) " -ForegroundColor Yellow
-if ($loadedIds -contains "local-swarm") {
-    Write-Host ""
-    Write-Host "  [OK] local-swarm is already resident." -ForegroundColor Green
-} else {
-    $loadArgs1 = @("load", $swarmKey, "--identifier", "local-swarm", "--context-length", "$SwarmCtx", "--parallel", "4", "--gpu", "max")
-    if ($TtlSeconds -gt 0) { $loadArgs1 += @("--ttl", "$TtlSeconds") }
-    $r1 = Invoke-LmsQuiet -Arguments $loadArgs1 -LogPrefix "lms-load-swarm" -TimeoutSeconds 180 -ShowDots
-    if ($r1.ExitCode -ne 0) {
-        Write-Host "  [FAIL] Failed to load local-swarm (exit code $($r1.ExitCode))." -ForegroundColor Red
-        foreach ($l in ($r1.FilteredOutput | Select-Object -Last 5)) { Write-Host "  $l" -ForegroundColor DarkGray }
-        exit 1
-    }
-    Write-Host "  [OK] local-swarm loaded." -ForegroundColor Green
+$modelsList = @()
+try {
+    $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/v0/models" -TimeoutSec 5
+    $modelsList = @($mResp.data)
+} catch {
+    $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/models" -TimeoutSec 5
+    $modelsList = @($mResp.data)
 }
 
-# Load Tier 2: local-coder
-if ($coderMode -eq "lmstudio") {
-    Write-Host -NoNewline "[4/4] Loading Tier 2 (local-coder: $coderKey | ctx=$CoderCtx) " -ForegroundColor Yellow
-    if ($loadedIds -contains "local-coder") {
-        Write-Host ""
-        Write-Host "  [OK] local-coder is already resident." -ForegroundColor Green
-    } else {
-        $loadArgs2 = @("load", $coderKey, "--identifier", "local-coder", "--context-length", "$CoderCtx", "--parallel", "1", "--gpu", "max")
-        if ($TtlSeconds -gt 0) { $loadArgs2 += @("--ttl", "$TtlSeconds") }
-        $r2 = Invoke-LmsQuiet -Arguments $loadArgs2 -LogPrefix "lms-load-coder" -TimeoutSeconds 240 -ShowDots
-        if ($r2.ExitCode -ne 0) {
-            Write-Host "  [FAIL] Failed to load local-coder (exit code $($r2.ExitCode))." -ForegroundColor Red
-            foreach ($l in ($r2.FilteredOutput | Select-Object -Last 5)) { Write-Host "  $l" -ForegroundColor DarkGray }
-            exit 1
-        }
-        Write-Host "  [OK] local-coder loaded." -ForegroundColor Green
-    }
+$loadedModels = @($modelsList | Where-Object { $_.state -eq "loaded" })
+$legacyLoaded = @($loadedModels | Where-Object { $_.id -eq "local-swarm" -or $_.id -eq "local-coder" -or $_.id -like "*bonsai*" })
+if ($legacyLoaded.Count -gt 0) {
+    Write-Host "  [INFO] Unloading retired/legacy pinned model(s)..." -ForegroundColor Gray
+    $null = Invoke-LmsQuiet -Arguments @("unload", "--all") -LogPrefix "lms-unload" -TimeoutSeconds 30
+    $loadedModels = @()
+}
+
+$scoutLoaded = @($loadedModels | Where-Object { $_.id -eq $swarmKey })
+Write-Host "[3/3] Warming scout model ($swarmKey | target ctx=$SwarmCtx)..." -ForegroundColor Yellow
+if ($scoutLoaded.Count -ge 1) {
+    $ctxLabel = if ($scoutLoaded[0].loaded_context_length) { "ctx=$($scoutLoaded[0].loaded_context_length)" } else { "loaded" }
+    Write-Host "  [OK] $swarmKey is already warm ($ctxLabel)." -ForegroundColor Green
 } else {
-    Write-Host "[4/4] Tier 2 is configured in standalone llama-server mode (port $($state.coderPort))." -ForegroundColor Cyan
-    Write-Host "  Start your standalone PrismML llama-server if it is not already running." -ForegroundColor Yellow
+    Write-Host "  [INFO] Loading '$swarmKey' using saved LM Studio defaults..." -ForegroundColor Gray
+    try {
+        $warmBody = @{
+            model            = $swarmKey
+            temperature      = 0.1
+            max_tokens       = 16
+            reasoning_effort = "none"
+            messages         = @(@{ role = "user"; content = "Reply: OK" })
+        } | ConvertTo-Json -Depth 5
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType "application/json" -Body $warmBody -TimeoutSec 90
+        Write-Host "  [OK] $swarmKey warmed and ready." -ForegroundColor Green
+    } catch {
+        Write-Host "  [WARN] Could not warm $swarmKey ($($_.Exception.Message)). It will load on first request." -ForegroundColor Yellow
+    }
 }
 
 Write-Host ""
@@ -251,4 +238,4 @@ try {
 }
 
 Write-Host ""
-Write-Host "[DONE] Stack is warm and ready for T3 Code." -ForegroundColor Green
+Write-Host "[DONE] Scout stack is warm and ready for T3 Code." -ForegroundColor Green

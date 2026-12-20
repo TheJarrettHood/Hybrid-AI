@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    HybridAI Control Panel - Single Desktop Menu for managing the local AI stack,
-    checking VRAM/health, syncing global rules from GitHub, and optimizing repos.
+    HybridAI Control Panel - Single Desktop Menu for managing the local scout stack,
+    checking GPU memory/health, syncing global rules from GitHub, and optimizing repos.
 #>
 $ErrorActionPreference = "Continue"
 
@@ -10,11 +10,12 @@ $scriptsDir = Join-Path $stackHome "scripts"
 $stateFile  = Join-Path $stackHome "stack-state.json"
 
 function Get-LiveStatus {
-    $port      = 1234
-    $overseer  = "Gemini"
-    $gpuName   = "Unknown GPU"
-    $ver       = "0.4.1"
-    $coderMode = "lmstudio"
+    $port     = 1234
+    $overseer = "Gemini"
+    $gpuName  = "Unknown GPU"
+    $ver      = "0.4.1"
+    $swarmKey = "qwen3.5-4b"
+    $parallel = 4
 
     if (Test-Path $stateFile) {
         try {
@@ -23,21 +24,29 @@ function Get-LiveStatus {
             if ($st.overseer)         { $overseer = $st.overseer }
             if ($st.gpuName)          { $gpuName = $st.gpuName }
             if ($st.installerVersion) { $ver = $st.installerVersion }
-            if ($st.coderMode)        { $coderMode = $st.coderMode }
+            if ($st.swarmModelKey)    { $swarmKey = $st.swarmModelKey }
+            if ($st.swarmParallel)    { $parallel = [int]$st.swarmParallel }
         } catch { }
     }
 
     $swarmStatus = "OFF"
-    $coderStatus = "OFF"
     try {
-        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/models" -TimeoutSec 2
-        $ids = @($resp.data | ForEach-Object { $_.id })
-        if ($ids -contains "local-swarm") { $swarmStatus = "LOADED" }
-        if ($ids -contains "local-coder") { $coderStatus = "LOADED" }
-    } catch { }
-
-    if ($coderMode -ne "lmstudio") {
-        $coderStatus = "STANDALONE"
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/v0/models" -TimeoutSec 2
+        $swItem = @($resp.data) | Where-Object { $_.id -eq $swarmKey } | Select-Object -First 1
+        if ($swItem) {
+            if ($swItem.state -eq "loaded") {
+                $k = if ($swItem.loaded_context_length) { [math]::Round([int]$swItem.loaded_context_length / 1024) } else { 0 }
+                $swarmStatus = if ($k -gt 0) { "LOADED (${k}K / ${parallel}x)" } else { "LOADED" }
+            } else {
+                $swarmStatus = "READY"
+            }
+        }
+    } catch {
+        try {
+            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/models" -TimeoutSec 2
+            $ids = @($resp.data | ForEach-Object { $_.id })
+            if ($ids -contains $swarmKey) { $swarmStatus = "READY" }
+        } catch { }
     }
 
     $lastSync = "Never"
@@ -53,8 +62,8 @@ function Get-LiveStatus {
         Version     = $ver
         Overseer    = $overseer
         GpuName     = $gpuName
+        SwarmKey    = $swarmKey
         SwarmStatus = $swarmStatus
-        CoderStatus = $coderStatus
         LastSync    = $lastSync
     }
 }
@@ -67,18 +76,16 @@ while ($true) {
     Write-Host "  HYBRIDAI CONTROL PANEL (v$($status.Version))" -ForegroundColor Cyan
     Write-Host "========================================================================" -ForegroundColor Cyan
     Write-Host ("  GPU       : {0}" -f $status.GpuName) -ForegroundColor Gray
-    Write-Host ("  Overseer  : {0} via T3 Code" -f $status.Overseer) -ForegroundColor Gray
+    Write-Host ("  Main AI   : {0} via T3 Code" -f $status.Overseer) -ForegroundColor Gray
     Write-Host ("  Rules Src : {0}" -f $status.LastSync) -ForegroundColor Gray
-    Write-Host -NoNewline "  Models    : local-swarm [" -ForegroundColor Gray
-    Write-Host -NoNewline $status.SwarmStatus -ForegroundColor $(if ($status.SwarmStatus -eq "LOADED") { "Green" } else { "Yellow" })
-    Write-Host -NoNewline "]  |  local-coder [" -ForegroundColor Gray
-    Write-Host -NoNewline $status.CoderStatus -ForegroundColor $(if ($status.CoderStatus -eq "LOADED" -or $status.CoderStatus -eq "STANDALONE") { "Green" } else { "Yellow" })
+    Write-Host -NoNewline ("  Scouts    : {0} [" -f $status.SwarmKey) -ForegroundColor Gray
+    Write-Host -NoNewline $status.SwarmStatus -ForegroundColor $(if ($status.SwarmStatus -like "LOADED*") { "Green" } elseif ($status.SwarmStatus -eq "READY") { "Cyan" } else { "Yellow" })
     Write-Host "]" -ForegroundColor Gray
     Write-Host "========================================================================" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "  [1] Start AI Stack              (Sync GitHub rules + start server + load both models)" -ForegroundColor White
-    Write-Host "  [2] Stop AI Stack               (Unload all models & free 16 GB VRAM for gaming)" -ForegroundColor White
-    Write-Host "  [3] Health Check & Live Ping    (Check CLIs, VRAM spillover & tool-calling)" -ForegroundColor White
+    Write-Host "  [1] Start AI Stack              (Sync GitHub rules + start server + warm scout model)" -ForegroundColor White
+    Write-Host "  [2] Stop AI Stack               (Unload model & free GPU memory for gaming)" -ForegroundColor White
+    Write-Host "  [3] Health Check & Live Ping    (Check CLIs, GPU memory & parallel scouts)" -ForegroundColor White
     Write-Host "  [4] Optimize a Coding Project   (Optional: add REPO_MAP.md + t3.json to a repo)" -ForegroundColor White
     Write-Host "  [5] Sync AI Rules from GitHub   (Pull latest rules from TheJarrettHood/Hybrid-AI)" -ForegroundColor White
     Write-Host "  [6] Open HybridAI Folder        (View logs, stack-state.json & STACK_VERSIONS.md)" -ForegroundColor White

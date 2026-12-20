@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-    Health check for HybridAI:
+    Health check for HybridAI (2-tier Scouts + Main AI):
     CLI versions, 64-bit GPU VRAM + Shared spillover check, LM Studio server,
-    exact local-swarm & local-coder aliases, Global AI policies (Gemini/Claude/
-    OpenCode/Global Gitignore), and optional -LivePing (1024-token reasoning-safe
-    coherence + JSON tool-calling test).
+    Qwen3.5 4B scout model & context, Global AI policies (Gemini/Claude/OpenCode/
+    Global Gitignore), and optional -LivePing (parallel scout responsiveness check).
 #>
 param(
     [switch]$LivePing,
@@ -127,21 +126,27 @@ if ((Test-Path $lmsCandidate) -and ($env:Path -notlike "*$lmsCandidate*")) {
     $env:Path = "$lmsCandidate;$env:Path"
 }
 
-$stackHome = Join-Path $env:USERPROFILE "HybridAIStack"
-$stateFile = Join-Path $stackHome "stack-state.json"
-$lmPort    = 1234
-$coderMode = "lmstudio"
-$coderPort = 1234
-$overseer  = "Gemini"
+$stackHome     = Join-Path $env:USERPROFILE "HybridAIStack"
+$stateFile     = Join-Path $stackHome "stack-state.json"
+$lmPort        = 1234
+$swarmKey      = "qwen3.5-4b"
+$swarmCtx      = 262144
+$swarmParallel = 4
+$overseer      = "Gemini"
 if (Test-Path $stateFile) {
     try {
         $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if ($st.lmStudioPort) { $lmPort = [int]$st.lmStudioPort }
-        if ($st.coderMode)    { $coderMode = $st.coderMode }
-        if ($st.coderPort)    { $coderPort = [int]$st.coderPort }
-        if ($st.overseer)     { $overseer = $st.overseer }
+        if ($st.lmStudioPort)  { $lmPort = [int]$st.lmStudioPort }
+        if ($st.swarmModelKey) { $swarmKey = $st.swarmModelKey }
+        if ($st.swarmCtx)      { $swarmCtx = [int]$st.swarmCtx }
+        if ($st.swarmParallel) { $swarmParallel = [int]$st.swarmParallel }
+        if ($st.overseer)      { $overseer = $st.overseer }
     } catch { }
 }
+
+$opencodeBin = "opencode"
+$ocCmdObj = Get-Command opencode.cmd -ErrorAction SilentlyContinue
+if ($ocCmdObj) { $opencodeBin = $ocCmdObj.Source }
 
 $passCount = 0
 $warnCount = 0
@@ -157,7 +162,7 @@ function Report-Check {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  HYBRIDAI HEALTH CHECK" -ForegroundColor Cyan
+Write-Host "  HYBRIDAI HEALTH CHECK (SCOUT STACK)" -ForegroundColor Cyan
 Write-Host "  OK = fine   WARN = worth a look   FAIL = needs fixing" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
@@ -169,10 +174,10 @@ if ($bionicProc.Count -gt 0) {
 }
 
 $cliList = @(
-    @{ Name = "git";      Cmd = "git";      Flag = "--version" },
-    @{ Name = "node";     Cmd = "node";     Flag = "-v" },
-    @{ Name = "lms";      Cmd = "lms";      Flag = "--version" },
-    @{ Name = "opencode"; Cmd = "opencode"; Flag = "--version" }
+    @{ Name = "git";      Cmd = "git";        Flag = "--version" },
+    @{ Name = "node";     Cmd = "node";       Flag = "-v" },
+    @{ Name = "lms";      Cmd = "lms";        Flag = "--version" },
+    @{ Name = "opencode"; Cmd = $opencodeBin; Flag = "--version" }
 )
 if ($overseer -eq "Claude") {
     $cliList += @{ Name = "claude"; Cmd = "claude"; Flag = "--version" }
@@ -199,17 +204,17 @@ if ($RunClaudeDoctor -and (Get-Command claude -ErrorAction SilentlyContinue)) {
 Write-Host ""
 Write-Host "--- Graphics memory ---" -ForegroundColor Cyan
 $gpus = @(Get-AccurateGpuInventory)
-$discrete16 = @($gpus | Where-Object { $_.VramGB -ge 15.0 })
+$qualifying = @($gpus | Where-Object { $_.VramGB -ge 7.5 })
 $hasIGpu    = @($gpus | Where-Object { $_.VramGB -lt 6.0 -and $_.Name -match "Intel|Radeon\(TM\) Graphics|UHD|Iris" }).Count -gt 0
 
 foreach ($g in $gpus) {
     Report-Check "OK" "Graphics card" "$($g.Name), $($g.VramGB) GB (driver $($g.DriverVersion))"
 }
-if ($discrete16.Count -eq 0) {
-    Report-Check "FAIL" "Graphics card size" "No card with 16 GB of memory was found. Both models will not fit."
+if ($qualifying.Count -eq 0) {
+    Report-Check "FAIL" "Graphics card size" "No card with 8 GB+ of memory was found for Qwen3.5 4B."
 }
-if ($discrete16.Count -gt 0 -and $hasIGpu) {
-    Report-Check "WARN" "Two graphics chips" "In LM Studio's Hardware settings, make sure only $($discrete16[0].Name) is on."
+if ($qualifying.Count -gt 0 -and $hasIGpu) {
+    Report-Check "WARN" "Two graphics chips" "In LM Studio's Hardware settings, make sure only $($qualifying[0].Name) is on."
 }
 
 try {
@@ -223,7 +228,7 @@ try {
         Report-Check "OK" "Graphics memory used" "$maxDedGB GB"
     }
     if ($maxShrGB -gt 1.5) {
-        Report-Check "WARN" "Slower shared memory" "$maxShrGB GB. Graphics memory is full, so models run slowly. Close heavy apps, then choose Stop and Start."
+        Report-Check "WARN" "Slower shared memory" "$maxShrGB GB. Graphics memory is full, so scouts run slowly. Close heavy apps, then choose Stop and Start."
     } else {
         Report-Check "OK" "Slower shared memory" "$maxShrGB GB (a little is normal)"
     }
@@ -232,34 +237,44 @@ try {
 }
 
 Write-Host ""
-Write-Host "--- Local models ---" -ForegroundColor Cyan
-$loadedIds = @()
+Write-Host "--- Local scout model ---" -ForegroundColor Cyan
+$modelsInfo = @()
+$modelIds = @()
+$serverOk = $false
 try {
-    $modelsResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/models" -TimeoutSec 5
-    $loadedIds = @($modelsResp.data | ForEach-Object { $_.id })
+    $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/api/v0/models" -TimeoutSec 5
+    $modelsInfo = @($mResp.data)
+    $modelIds = @($modelsInfo | ForEach-Object { $_.id })
+    $serverOk = $true
     Report-Check "OK" "LM Studio server" "Running (port $lmPort)"
 } catch {
-    Report-Check "FAIL" "LM Studio server" "Not running. Choose [1] Start AI Stack in the Control Panel."
-}
-
-if ($loadedIds -contains "local-swarm") {
-    Report-Check "OK" "Scouts (local-swarm)" "Loaded"
-} else {
-    Report-Check "FAIL" "Scouts (local-swarm)" "Not loaded. Choose [1] Start AI Stack in the Control Panel."
-}
-
-if ($coderMode -eq "lmstudio") {
-    if ($loadedIds -contains "local-coder") {
-        Report-Check "OK" "Coder (local-coder)" "Loaded"
-    } else {
-        Report-Check "FAIL" "Coder (local-coder)" "Not loaded. Choose [1] Start AI Stack in the Control Panel."
-    }
-} else {
     try {
-        $coderResp = Invoke-RestMethod -Uri "http://127.0.0.1:$coderPort/v1/models" -TimeoutSec 5
-        Report-Check "OK" "Coder (own server)" "Running (port $coderPort)"
+        $modelsResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/models" -TimeoutSec 5
+        $modelsInfo = @($modelsResp.data)
+        $modelIds = @($modelsInfo | ForEach-Object { $_.id })
+        $serverOk = $true
+        Report-Check "OK" "LM Studio server" "Running (port $lmPort)"
     } catch {
-        Report-Check "FAIL" "Coder (own server)" "Not answering on port $coderPort. Start your llama-server."
+        Report-Check "FAIL" "LM Studio server" "Not running. Choose [1] Start AI Stack in the Control Panel."
+    }
+}
+
+if ($serverOk) {
+    if ($modelIds -contains $swarmKey) {
+        Report-Check "OK" "Scout model ($swarmKey)" "Available"
+    } else {
+        Report-Check "FAIL" "Scout model ($swarmKey)" "Not found in LM Studio."
+    }
+    $scoutInfo = $modelsInfo | Where-Object { $_.id -eq $swarmKey } | Select-Object -First 1
+    if ($scoutInfo -and $scoutInfo.state -eq "loaded") {
+        $actualCtx = if ($scoutInfo.loaded_context_length) { [int]$scoutInfo.loaded_context_length } else { 0 }
+        if ($swarmCtx -gt 0 -and $actualCtx -gt 0 -and $actualCtx -lt $swarmCtx) {
+            Report-Check "WARN" "Scout context loaded" "$actualCtx (expected $swarmCtx; check BOM-free .gguf.json)."
+        } else {
+            Report-Check "OK" "Scout context loaded" "ctx=$actualCtx (parallel=$swarmParallel)"
+        }
+    } else {
+        Report-Check "OK" "Scout slot status" "Idle (auto-loads on first scout request)"
     }
 }
 
@@ -269,7 +284,7 @@ $policyChecks = @(
     @{ Label = "Rules for Gemini";   Path = (Join-Path $env:USERPROFILE ".gemini\AGENTS.md") },
     @{ Label = "Rules for Claude";   Path = (Join-Path $env:USERPROFILE ".claude\CLAUDE.md") },
     @{ Label = "Rules for OpenCode"; Path = (Join-Path $env:USERPROFILE ".config\opencode\AGENTS.md") },
-    @{ Label = "OpenCode settings";        Path = (Join-Path $env:USERPROFILE ".config\opencode\opencode.jsonc") }
+    @{ Label = "OpenCode settings";  Path = (Join-Path $env:USERPROFILE ".config\opencode\opencode.jsonc") }
 )
 foreach ($pc in $policyChecks) {
     if (Test-Path $pc.Path) {
@@ -277,11 +292,6 @@ foreach ($pc in $policyChecks) {
     } else {
         Report-Check "FAIL" $pc.Label "Missing: $($pc.Path). Run setup again."
     }
-}
-
-$ocRulesPath = Join-Path $env:USERPROFILE ".config\opencode\AGENTS.md"
-if ((Test-Path $ocRulesPath) -and ((Get-Content $ocRulesPath -Raw) -match "Hybrid AI Orchestration & Quota")) {
-    Report-Check "WARN" "Rules for OpenCode" "Out of date, which slows the local models. Choose [5] Sync AI Rules in the Control Panel."
 }
 
 $ignored = Invoke-NativeSafe -FilePath "git" -Arguments @("config", "--global", "--path", "core.excludesfile")
@@ -297,7 +307,7 @@ if ((Test-Path $ignorePath) -and ((Get-Content $ignorePath -Raw) -match "(?m)^\s
 }
 
 $ocRoot = Join-Path $env:USERPROFILE ".config\opencode"
-foreach ($agentFile in @("swarm-scout.md", "test-triage.md", "local-coder.md", "diff-reviewer.md")) {
+foreach ($agentFile in @("swarm-scout.md", "test-triage.md")) {
     $p = Join-Path $ocRoot "agents\$agentFile"
     if (Test-Path $p) {
         Report-Check "OK" "Helper: $($agentFile -replace '\.md$', '')" "Installed"
@@ -314,86 +324,93 @@ if (Test-Path $lastSyncFile) {
     } catch { }
 }
 
-if (Get-Command opencode -ErrorAction SilentlyContinue) {
-    $ocRes = Invoke-NativeSafe -FilePath "opencode" -Arguments @("models")
-    $ocModels = @($ocRes.Output | ForEach-Object { $_.Trim() })
-    $coderRef = if ($coderMode -eq "lmstudio") { "lmstudio/local-coder" } else { "bonsai-standalone/local-coder" }
-    foreach ($ref in @("lmstudio/local-swarm", $coderRef)) {
-        if ($ocModels -contains $ref) {
-            Report-Check "OK" "OpenCode can use" $ref
+$ocConfigPath = Join-Path $env:USERPROFILE ".config\opencode\opencode.jsonc"
+if (Test-Path -LiteralPath $ocConfigPath) {
+    try {
+        $ocRaw = [System.IO.File]::ReadAllText($ocConfigPath)
+        $ocCfg = $ocRaw | ConvertFrom-Json
+        $hasT3Deny = @($ocCfg.policies | Where-Object { $_.action -eq "mcp.use" -and $_.resource -eq "t3-code-*" -and $_.effect -eq "deny" }).Count -gt 0
+        if ($hasT3Deny) {
+            Report-Check "OK" "OpenCode policies" "t3-code-* MCP tools stripped"
         } else {
-            Report-Check "FAIL" "OpenCode can use" "$ref is missing, so that model cannot be used. Run setup again."
+            Report-Check "WARN" "OpenCode policies" "Missing mcp.use t3-code-* deny rule; starting prompt will be bloated."
         }
+        if ($ocCfg.compaction -and $ocCfg.compaction.auto -eq $false) {
+            Report-Check "OK" "OpenCode compaction" "auto=false (prevents compaction loops)"
+        } else {
+            Report-Check "WARN" "OpenCode compaction" "auto is not false; sessions may loop on compaction."
+        }
+        if ($ocCfg.agents -and $ocCfg.agents.build -and $ocCfg.agents.build.steps) {
+            Report-Check "OK" "OpenCode build steps" "steps=$($ocCfg.agents.build.steps)"
+        } else {
+            Report-Check "WARN" "OpenCode build steps" "agents.build.steps is not set."
+        }
+        if ($ocRaw -match "local-coder|ternary-bonsai") {
+            Report-Check "WARN" "Retired coder entries" "opencode.jsonc still references local-coder or ternary-bonsai."
+        } else {
+            Report-Check "OK" "OpenCode config clean" "Scout-only (no local-coder entries)"
+        }
+    } catch {
+        Report-Check "WARN" "OpenCode settings parse" "Could not parse $ocConfigPath"
+    }
+}
+
+$swarmRef = "lmstudio/$swarmKey"
+if (Get-Command $opencodeBin -ErrorAction SilentlyContinue) {
+    $ocRes = Invoke-NativeSafe -FilePath $opencodeBin -Arguments @("models")
+    $ocModels = @($ocRes.Output | ForEach-Object { $_.Trim() })
+    if ($ocModels -contains $swarmRef) {
+        Report-Check "OK" "OpenCode can use" $swarmRef
+    } else {
+        Report-Check "FAIL" "OpenCode can use" "$swarmRef is missing, so scouts cannot be used. Run setup again."
     }
 }
 
 if ($LivePing) {
     Write-Host ""
-    Write-Host "--- Asking each model a question (can take a minute) ---" -ForegroundColor Cyan
-
+    Write-Host "--- Pinging $swarmParallel parallel scouts ---" -ForegroundColor Cyan
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $body1 = @{
-            model       = "local-swarm"
-            temperature = 0.1
-            max_tokens  = 256
-            messages    = @(@{ role = "user"; content = "Reply with exactly: SWARM_READY" })
-        } | ConvertTo-Json -Depth 5
-        $r1 = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body1 -TimeoutSec 60
+        $jobs = @()
+        for ($i = 1; $i -le $swarmParallel; $i++) {
+            $jobs += Start-Job -ScriptBlock {
+                param($port, $idx, $modelId)
+                $body = @{
+                    model            = $modelId
+                    temperature      = 0.1
+                    max_tokens       = 64
+                    reasoning_effort = "none"
+                    messages         = @(@{ role = "user"; content = "Reply with exactly: SCOUT_${idx}_OK" })
+                } | ConvertTo-Json -Depth 5
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
+                return ($r.choices[0].message.content).Trim()
+            } -ArgumentList $lmPort, $i, $swarmKey
+        }
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        $results = @($jobs | Wait-Job -Timeout 90 | Receive-Job)
+        $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+        $ErrorActionPreference = $prevEap
         $sw.Stop()
-        $txt1 = if ($r1.choices[0].message.content) { ($r1.choices[0].message.content).Trim() } else { "<empty>" }
-        Report-Check "OK" "Scouts answer" ("{0:N1} seconds: {1}" -f $sw.Elapsed.TotalSeconds, $txt1)
-    } catch {
-        Report-Check "FAIL" "Scouts answer" $_.Exception.Message
-    }
-
-    $coderUrl = if ($coderMode -eq "lmstudio") { "http://127.0.0.1:$lmPort/v1/chat/completions" } else { "http://127.0.0.1:$coderPort/v1/chat/completions" }
-    try {
-        $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
-        $body2 = @{
-            model       = "local-coder"
-            temperature = 0.0
-            max_tokens  = 4096
-            messages    = @(
-                @{ role = "system"; content = "You are a concise coding assistant. Call the read_file tool immediately without lengthy reasoning." },
-                @{ role = "user"; content = "Inspect lines 1 to 20 of src/app.ts using the read_file tool." }
-            )
-            tools       = @(
-                @{
-                    type     = "function"
-                    function = @{
-                        name        = "read_file"
-                        description = "Read a line range from a source file"
-                        parameters  = @{
-                            type       = "object"
-                            properties = @{
-                                path       = @{ type = "string" }
-                                start_line = @{ type = "integer" }
-                                end_line   = @{ type = "integer" }
-                            }
-                            required   = @("path", "start_line", "end_line")
-                        }
-                    }
-                }
-            )
-            tool_choice = "auto"
-        } | ConvertTo-Json -Depth 10
-        $r2 = Invoke-RestMethod -Uri $coderUrl -Method Post -ContentType "application/json" -Body $body2 -TimeoutSec 120
-        $sw2.Stop()
-        $choice2 = $r2.choices[0]
-        $msg2 = $choice2.message
-        if ($msg2.tool_calls -and $msg2.tool_calls.Count -gt 0) {
-            $tc = $msg2.tool_calls[0].function
-            Report-Check "OK" "Coder can use tools" ("Yes ({0:N1} seconds)" -f $sw2.Elapsed.TotalSeconds)
-        } elseif ($choice2.finish_reason -eq "length") {
-            Report-Check "WARN" "Coder can use tools" "It ran out of room while thinking. In LM Studio's Inference tab, set its reasoning token budget to 3072."
+        if ($results.Count -eq $swarmParallel) {
+            Report-Check "OK" "Parallel scouts answer" ("{0}/{1} in {2:N1} s ({3})" -f $results.Count, $swarmParallel, $sw.Elapsed.TotalSeconds, ($results -join ", "))
         } else {
-            $snippet = if ($msg2.content) { $msg2.content.Substring(0, [Math]::Min(80, $msg2.content.Length)) } else { "<empty>" }
-            Report-Check "WARN" "Coder can use tools" ("It answered with text instead: {0}" -f $snippet)
+            Report-Check "FAIL" "Parallel scouts answer" ("Only {0} of {1} scouts answered." -f $results.Count, $swarmParallel)
         }
     } catch {
-        Report-Check "FAIL" "Coder can use tools" $_.Exception.Message
+        Report-Check "FAIL" "Parallel scouts answer" $_.Exception.Message
     }
+
+    try {
+        $dedSamples2 = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+        $shrSamples2 = (Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop).CounterSamples
+        $maxDedGB2 = [math]::Round((($dedSamples2 | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
+        $maxShrGB2 = [math]::Round((($shrSamples2 | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
+        if ($maxShrGB2 -gt 1.5) {
+            Report-Check "WARN" "VRAM after scout ping" "$maxDedGB2 GB dedicated / $maxShrGB2 GB shared (spillover)."
+        } else {
+            Report-Check "OK" "VRAM after scout ping" "$maxDedGB2 GB dedicated / $maxShrGB2 GB shared"
+        }
+    } catch { }
 }
 
 Write-Host ""

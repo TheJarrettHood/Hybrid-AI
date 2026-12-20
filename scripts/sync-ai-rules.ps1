@@ -8,7 +8,7 @@
 #>
 param(
     [string]$RepoUrl = "",
-    [string]$CoderProviderRef = "",
+    [string]$SwarmProviderRef = "",
     [switch]$Quiet
 )
 
@@ -113,21 +113,21 @@ $scriptDir      = Split-Path -Parent $MyInvocation.MyCommand.Path
 $installerRoot  = Split-Path -Parent $scriptDir
 
 $defaultRepoUrl = "https://github.com/TheJarrettHood/Hybrid-AI.git"
-$savedCoderMode = "lmstudio"
+$savedSwarmKey  = "qwen3.5-4b"
 if (Test-Path $stateFile) {
     try {
         $st = Get-Content $stateFile -Raw | ConvertFrom-Json
         if ([string]::IsNullOrWhiteSpace($RepoUrl) -and $st.rulesRepoUrl) {
             $RepoUrl = $st.rulesRepoUrl
         }
-        if ($st.coderMode) { $savedCoderMode = $st.coderMode }
+        if ($st.swarmModelKey) { $savedSwarmKey = $st.swarmModelKey }
     } catch { }
 }
 if ([string]::IsNullOrWhiteSpace($RepoUrl)) {
     $RepoUrl = $defaultRepoUrl
 }
-if ([string]::IsNullOrWhiteSpace($CoderProviderRef)) {
-    $CoderProviderRef = if ($savedCoderMode -eq "lmstudio") { "lmstudio/local-coder" } else { "bonsai-standalone/local-coder" }
+if ([string]::IsNullOrWhiteSpace($SwarmProviderRef)) {
+    $SwarmProviderRef = "lmstudio/$savedSwarmKey"
 }
 
 $sourceDir = ""
@@ -224,15 +224,24 @@ if ($workerRulePath) {
     $skippedFiles++
 }
 
-# 3d. Global OpenCode 4 subagents (~/.config/opencode/agents/*.md)
+# 3d. Global OpenCode local scout helpers (~/.config/opencode/agents/*.md)
 $ocAgentsDir = Join-Path $env:USERPROFILE ".config\opencode\agents"
 New-Item -ItemType Directory -Force -Path $ocAgentsDir | Out-Null
+
+# Remove retired helper agents if left over from an older version
+foreach ($retired in @("local-coder.md", "diff-reviewer.md")) {
+    $retiredPath = Join-Path $ocAgentsDir $retired
+    if (Test-Path -LiteralPath $retiredPath) {
+        Backup-UserFile $retiredPath
+        Remove-Item -LiteralPath $retiredPath -Force
+    }
+}
 
 $agentCount = 0
 if (Test-Path $agentsSrc) {
     $agentFiles = @(Get-ChildItem -Path $agentsSrc -Filter "*.md" -File)
     foreach ($af in $agentFiles) {
-        $rendered = (Read-TextFile $af.FullName).Replace("__CODER_MODEL__", $CoderProviderRef)
+        $rendered = (Read-TextFile $af.FullName).Replace("__SWARM_MODEL__", $SwarmProviderRef)
         $agentDest = Join-Path $ocAgentsDir $af.Name
         if ((Read-TextFile $agentDest) -cne $rendered) {
             Backup-UserFile $agentDest
@@ -282,4 +291,4 @@ if ($skippedFiles -gt 0) {
     Write-SyncMsg "WARN" "Rules updated from $syncSourceLabel, but $skippedFiles could not be updated (see above)."
     exit 1
 }
-Write-SyncMsg "OK" "Rules are up to date for Gemini, Claude, OpenCode and $agentCount local helpers. Source: $syncSourceLabel"
+Write-SyncMsg "OK" "Rules are up to date for Gemini, Claude, OpenCode and $agentCount local scout helpers. Source: $syncSourceLabel"

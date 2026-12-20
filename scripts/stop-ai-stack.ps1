@@ -120,16 +120,6 @@ Write-Host "============================================================" -Foreg
 Write-Host "  STOPPING HYBRIDAI STACK (FLUSHING ALL GPU VRAM)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-$coderMode = "lmstudio"
-$coderPort = 1235
-$stateFile = Join-Path $env:USERPROFILE "HybridAIStack\stack-state.json"
-if (Test-Path $stateFile) {
-    try {
-        $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if ($st.coderMode) { $coderMode = $st.coderMode }
-        if ($st.coderPort) { $coderPort = [int]$st.coderPort }
-    } catch { }
-}
 $flushed = $false
 
 if (-not (Get-Command lms -ErrorAction SilentlyContinue)) {
@@ -165,18 +155,6 @@ if (Get-Command lms -ErrorAction SilentlyContinue) {
     }
 } else {
     Write-Host "[WARN] 'lms' CLI not found on PATH." -ForegroundColor Yellow
-}
-
-# Only stop the standalone coder server this stack uses, never other llama-server processes
-if ($coderMode -ne "lmstudio") {
-    $ownerIds = @(Get-NetTCPConnection -LocalPort $coderPort -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-    foreach ($ownerId in $ownerIds) {
-        $llamaProc = Get-Process -Id $ownerId -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq "llama-server" }
-        if ($llamaProc) {
-            Write-Host "[INFO] Stopping standalone llama-server on port $coderPort..." -ForegroundColor Yellow
-            $llamaProc | Stop-Process -Force -ErrorAction SilentlyContinue
-        }
-    }
 }
 
 Write-Host ""

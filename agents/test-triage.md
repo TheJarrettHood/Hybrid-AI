@@ -1,7 +1,7 @@
 ---
 description: Runs one targeted test, linter, or build and turns noisy output into a short failure report. Cannot edit files.
 mode: subagent
-model: lmstudio/local-swarm
+model: __SWARM_MODEL__
 steps: 8
 permissions:
   - action: "*"

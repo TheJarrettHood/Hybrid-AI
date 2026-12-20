@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    HybridAI v0.4.1 - Automated Windows 11 setup for the 3-tier Hybrid AI Coding Stack.
-    - Hard 16 GB+ dedicated GPU VRAM gate (accurate 64-bit detection).
-    - Preserves chosen local models:
-        Tier 1: Qwen3.5 4B (local-swarm, 48K ctx shared by 4 scouts)
-        Tier 2: Ternary Bonsai 2.5 27B Q2_0 (local-coder, 16K VRAM-safe default)
-    - Supports Gemini Pro OR Claude as Tier 3 Overseer.
+    HybridAI v0.4.1 - Automated Windows 11 setup for the 2-tier Hybrid AI Coding Stack.
+    - Hard 8 GB+ dedicated GPU VRAM gate (accurate 64-bit detection).
+    - Preserves local scout model:
+        Tier 1: Qwen3.5 4B (256K pool / 4 parallel @ 64K each, Q8_0 cache on 16 GB+ cards;
+                64K pool / 2 parallel @ 32K each on 8-15 GB cards)
+    - Supports Gemini Pro OR Claude as Tier 2 Main AI via T3 Code.
     - Non-blocking LM Studio Bionic warning (informs user to edit settings in standard LM Studio).
-    - Tests both local models (answers, tool use, GPU memory) before connecting them.
+    - Tests parallel local scouts and GPU memory before connecting them.
     - Global-first AI policies (~/.gemini, ~/.claude, ~/.config/opencode, global .gitignore)
       with automatic GitHub sync from https://github.com/TheJarrettHood/Hybrid-AI.
     - Installs ONE single Desktop shortcut: HybridAI Control Panel.
@@ -479,17 +479,16 @@ function Get-ModelVisionFiles {
 }
 
 function Disable-ModelVision {
-    # Both models plus their vision parts need ~16.7 GB with a normal desktop open, so a 16 GB
-    # card spills into shared memory and runs ~2.7x slower. The coding agents are text-only.
+    # Disables unused image-reading projector files (mmproj*.gguf) on smaller GPUs.
     param([string[]]$ModelKeys)
     $files = @(Get-ModelVisionFiles -ModelKeys $ModelKeys)
     if ($files.Count -eq 0) { return }
     $sizeGB = [math]::Round((($files | Measure-Object -Property Length -Sum).Sum / 1GB), 1)
     Write-Host ""
-    Write-Host "OPTIONAL SPEED-UP: turn off image reading for the local models" -ForegroundColor Yellow
-    Write-Host "  Both models can read images, but HybridAI never uses that. It takes $sizeGB GB plus working" -ForegroundColor White
-    Write-Host "  memory, which is enough to overfill a 16 GB graphics card and slow both models down a lot." -ForegroundColor White
-    Write-Host "  Nothing is deleted: the files are renamed to end in .disabled. Rename them back to undo it." -ForegroundColor Gray
+    Write-Host "OPTIONAL SPEED-UP: turn off image reading for the local scout model" -ForegroundColor Yellow
+    Write-Host "  Qwen3.5 4B includes an image-reading file ($sizeGB GB) that HybridAI never uses." -ForegroundColor White
+    Write-Host "  Turning it off frees graphics memory for larger scout context." -ForegroundColor White
+    Write-Host "  Nothing is deleted: the file is renamed to end in .disabled. Rename it back to undo it." -ForegroundColor Gray
     $ans = Read-Host "Turn image reading off? (recommended) [Y/n]"
     if ($ans -match "^(?i)n") { return }
     foreach ($f in $files) {
@@ -503,10 +502,32 @@ function Disable-ModelVision {
     Start-Sleep -Seconds 5   # let LM Studio re-index the model folders
 }
 
+function Set-LmStudioJitSettings {
+    # Sets the 60-minute idle TTL so scouts free GPU memory when inactive.
+    param([int]$TtlSeconds = 3600)
+    $settingsPath = Join-Path $env:USERPROFILE ".lmstudio\settings.json"
+    if (-not (Test-Path -LiteralPath $settingsPath)) { return $false }
+    try {
+        $saved = Join-Path $stackHome "backups"
+        New-Item -ItemType Directory -Force -Path $saved | Out-Null
+        Copy-Item -LiteralPath $settingsPath -Destination (Join-Path $saved ("lmstudio-settings.{0}.bak" -f (Get-Date -Format "yyyyMMdd-HHmmss"))) -Force
+        $cfg = [System.IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json
+        if (-not $cfg.developer) {
+            $cfg | Add-Member -NotePropertyName "developer" -NotePropertyValue ([PSCustomObject]@{}) -Force
+        }
+        $cfg.developer | Add-Member -NotePropertyName "jitModelTTL" -NotePropertyValue ([PSCustomObject]@{ enabled = $true; ttlSeconds = $TtlSeconds }) -Force
+        Write-Utf8NoBom -Path $settingsPath -Content ($cfg | ConvertTo-Json -Depth 20)
+        return $true
+    } catch {
+        Write-Warn "Could not update LM Studio settings.json: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Set-ModelLoadSettings {
-    # Saves the settings LM Studio keeps behind a model's gear icon. Returns $false when that
-    # cannot be done, so the caller can show the manual steps instead.
-    param([string]$ModelKey, [int]$ContextLength, [int]$Parallel, [int]$ThinkingTokens = 0)
+    # Saves the settings LM Studio keeps behind a model's gear icon (UTF-8 without BOM).
+    # Returns $false when that cannot be done, so the caller can show the manual steps instead.
+    param([string]$ModelKey, [int]$ContextLength, [int]$Parallel, [bool]$UseQ8Kv = $true)
     try {
         $res = Invoke-LmsQuiet -Arguments @("ls", "--json") -LogPrefix "lms-ls" -TimeoutSeconds 30
         $items = ($res.FilteredOutput -join "`n") | ConvertFrom-Json
@@ -529,23 +550,18 @@ function Set-ModelLoadSettings {
             if ($config.preset)    { $preset = $config.preset }
         }
 
-        $q8 = [ordered]@{ checked = $true; value = "q8_0" }
+        $kv = [ordered]@{ checked = $UseQ8Kv; value = "q8_0" }
         $loadSet = [ordered]@{
             "llm.load.contextLength"                    = $ContextLength
             "llm.load.llama.acceleration.offloadRatio"  = 1
             "llm.load.flashAttention"                   = "on"
             "llm.load.llama.flashAttention"             = $true
             "llm.load.numParallelSessions"              = $Parallel
-            "llm.load.llama.kCacheQuantizationType"     = $q8
-            "llm.load.llama.vCacheQuantizationType"     = $q8
+            "llm.load.llama.kCacheQuantizationType"     = $kv
+            "llm.load.llama.vCacheQuantizationType"     = $kv
         }
         $loadFields = @($loadFields | Where-Object { $_ -and -not $loadSet.Contains([string]$_.key) })
         foreach ($k in $loadSet.Keys) { $loadFields += [ordered]@{ key = $k; value = $loadSet[$k] } }
-        if ($ThinkingTokens -gt 0) {
-            $budgetKey = "llm.prediction.reasoning.budgetTokens"
-            $operationFields = @($operationFields | Where-Object { $_ -and $_.key -ne $budgetKey })
-            $operationFields += [ordered]@{ key = $budgetKey; value = [ordered]@{ checked = $true; value = $ThinkingTokens } }
-        }
 
         $new = [ordered]@{
             preset    = $preset
@@ -626,16 +642,15 @@ try {
     # =========================================================================
     Write-Banner "WELCOME TO HYBRIDAI v$InstallerVersion"
     Write-Host ""
-    Write-Host "  HybridAI lets three AIs share your coding work:" -ForegroundColor White
-    Write-Host "    Main AI  Gemini or Claude (online). Plans the work and checks the results." -ForegroundColor White
-    Write-Host "    Scouts   Qwen3.5 4B (on your PC). Up to 4 at once, searching and reading your code." -ForegroundColor White
-    Write-Host "    Coder    Ternary Bonsai 2.5 27B (on your PC). Makes small, well-defined edits." -ForegroundColor White
-    Write-Host "  The local models do the bulky work, so you use less of your Gemini or Claude limit." -ForegroundColor Gray
+    Write-Host "  HybridAI lets two AIs share your coding work:" -ForegroundColor White
+    Write-Host "    Main AI  Gemini or Claude (online). Plans, edits, and checks all code directly." -ForegroundColor White
+    Write-Host "    Scouts   Qwen3.5 4B (on your PC). Up to 4 at once (64K each on 16 GB+ cards), reading logs and code." -ForegroundColor White
+    Write-Host "  The free local scouts handle bulky discovery, so you use less of your Gemini or Claude limit." -ForegroundColor Gray
     Write-Host ""
     Write-Host "  What setup will do:" -ForegroundColor White
     Write-Host "    - Install any of these you don't have: Git, Node.js, LM Studio, OpenCode, T3 Code" -ForegroundColor Gray
     Write-Host "      (and Claude Code, if you choose Claude)" -ForegroundColor Gray
-    Write-Host "    - Download the two local models, about 11 GB in total" -ForegroundColor Gray
+    Write-Host "    - Download the local scout model (Qwen3.5 4B), about 3 GB" -ForegroundColor Gray
     Write-Host "    - Add AI rules to your Gemini, Claude and OpenCode settings (your own rules are kept)" -ForegroundColor Gray
     Write-Host "    - Replace your OpenCode settings file, if you have one (a backup is saved)" -ForegroundColor Gray
     Write-Host "    - Put its own files in $stackHome" -ForegroundColor Gray
@@ -647,7 +662,7 @@ try {
 
     # =========================================================================
     Write-Step -Number 1 -Title "CHECK YOUR PC" `
-        -What "Checking that your graphics card has enough memory to run both local models." `
+        -What "Checking that your graphics card has enough memory to run Qwen3.5 4B scouts." `
         -You  "Answer two short questions: graphics driver, and Gemini or Claude."
 
     $osInfo = Get-CimInstance Win32_OperatingSystem
@@ -662,23 +677,21 @@ try {
     Write-Host ""
     Write-Host "Graphics cards found:" -ForegroundColor White
     foreach ($g in $gpus) {
-        $tag = if ($g.VramGB -ge 15.0) { "[OK]" } else { "[too small for the local models]" }
-        $col = if ($g.VramGB -ge 15.0) { "Green" } else { "DarkGray" }
+        $tag = if ($g.VramGB -ge 7.5) { "[OK]" } else { "[too small for local scouts]" }
+        $col = if ($g.VramGB -ge 7.5) { "Green" } else { "DarkGray" }
         Write-Host ("  - {0} | {1} GB memory | driver {2}  {3}" -f $g.Name, $g.VramGB, $g.DriverVersion, $tag) -ForegroundColor $col
     }
 
-    # HARD 16 GB VRAM GATE
-    $qualifyingGpus = @($gpus | Where-Object { $_.VramGB -ge 15.0 } | Sort-Object -Property VramGB -Descending)
+    # HARD 8 GB VRAM GATE
+    $qualifyingGpus = @($gpus | Where-Object { $_.VramGB -ge 7.5 } | Sort-Object -Property VramGB -Descending)
     if ($qualifyingGpus.Count -eq 0) {
         Write-Host ""
         Write-Host "============================================================================" -ForegroundColor Red
-        Write-Host "  SETUP CANNOT CONTINUE: YOUR GRAPHICS CARD NEEDS 16 GB OF MEMORY" -ForegroundColor Red
+        Write-Host "  SETUP CANNOT CONTINUE: YOUR GRAPHICS CARD NEEDS 8 GB+ OF MEMORY" -ForegroundColor Red
         Write-Host "============================================================================" -ForegroundColor Red
-        Write-Host "  HybridAI keeps two AI models in graphics memory at the same time:" -ForegroundColor White
-        Write-Host "    Scouts (Qwen3.5 4B)             about 4 GB" -ForegroundColor White
-        Write-Host "    Coder (Ternary Bonsai 2.5 27B)    about 8 GB" -ForegroundColor White
-        Write-Host "    Windows and your open apps      about 2 GB" -ForegroundColor White
-        Write-Host "  With less than 16 GB they would not fit, and would run too slowly to be useful." -ForegroundColor White
+        Write-Host "  HybridAI runs Qwen3.5 4B scouts locally:" -ForegroundColor White
+        Write-Host "    8-15 GB card:  64K pool / 2 parallel @ 32K each (about 6.5 GB)" -ForegroundColor White
+        Write-Host "    16 GB+ card:  256K pool / 4 parallel @ 64K each (about 10.5 GB)" -ForegroundColor White
         Write-Host ""
         Write-Host "  Nothing was installed." -ForegroundColor White
         exit 1
@@ -735,8 +748,8 @@ try {
         -What "Installing the apps HybridAI needs. Anything you already have is skipped:",
               "  Git          keeps track of changes to your code",
               "  Node.js      runs developer tools",
-              "  LM Studio    runs the two local models",
-              "  OpenCode     lets the local models read and edit your code",
+              "  LM Studio    runs the local scout model",
+              "  OpenCode     lets the local scouts read files and run commands",
               "  T3 Code      the app you will work in" `
         -You  "Nothing, unless Windows asks for permission. If it does, choose Yes."
 
@@ -807,7 +820,7 @@ try {
 
     # =========================================================================
     Write-Step -Number 3 -Title "SET UP LM STUDIO" `
-        -What "LM Studio is the app that runs the two local models. Setup opens it for you." `
+        -What "LM Studio is the app that runs the local scout model. Setup opens it for you." `
         -You  "Change four settings in LM Studio, listed below. You only do this once."
 
     Show-BionicReminderIfNeeded -Context "changing the settings below"
@@ -839,12 +852,10 @@ try {
     Write-Host "  3. Run models on the graphics card, not the processor" -ForegroundColor White
     Write-Host "       Open Runtime, in the same settings window or the Developer tab." -ForegroundColor Gray
     Write-Host "       For GGUF, choose: $runtimeTip. Do not choose the CPU one." -ForegroundColor Gray
-    Write-Host "       If it offers an update, install it. The coder model needs build b11556 or newer." -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  4. Let both models stay loaded together" -ForegroundColor White
+    Write-Host "  4. Free graphics memory when idle" -ForegroundColor White
     Write-Host "       Open the Developer tab (the terminal icon), then Server Settings." -ForegroundColor Gray
-    Write-Host "       Turn OFF 'Only Keep Last JIT Loaded Model'." -ForegroundColor Gray
-    Write-Host "       Set 'Idle TTL' to 60 minutes, so unused models free your graphics memory." -ForegroundColor Gray
+    Write-Host "       Set 'Idle TTL' to 60 minutes, so an unused scout model frees your graphics memory." -ForegroundColor Gray
 
     $lmsReady = $false
     while (-not $lmsReady) {
@@ -860,23 +871,33 @@ try {
             if ($retry -match "^(?i)q") { exit 1 }
         }
     }
+    if (Set-LmStudioJitSettings -TtlSeconds 3600) {
+        Write-Ok "Confirmed 60-minute idle TTL in LM Studio settings.json."
+    }
 
     # =========================================================================
-    Write-Step -Number 4 -Title "DOWNLOAD AND LOAD THE LOCAL MODELS" `
-        -What "Downloading the scout model (about 3 GB) and the coder model (about 8 GB), then",
-              "loading both into your graphics memory. Models you already have are skipped." `
-        -You  "Usually just one yes/no question. If the models need downloading, this is the longest wait."
+    Write-Step -Number 4 -Title "DOWNLOAD AND LOAD THE SCOUT MODEL" `
+        -What "Downloading Qwen3.5 4B (about 3 GB), saving scout memory settings, and warming",
+              "the scout model. If you already have it downloaded, downloading is skipped." `
+        -You  "Usually nothing, unless LM Studio needs a manual download."
 
-    $lmPort    = 1234
-    $swarmCtx  = 49152   # One pool shared by 4 scouts. Needs the Q8 cache saved below to fit on 16 GB
-    $scoutCtx  = 16384   # Most that one scout may use
-    $coderThink = 3072   # Thinking cap. At 1024 the reviewer loops and may never give a verdict
-    $coderCtx  = 16384   # VRAM-safe 16K default (prevents Shared GPU Memory spillover on 16 GB GPUs)
-    $ttlSec    = 3600    # 60-min TTL avoids breaking custom aliases on short pauses
-    $coderMode = "lmstudio"
-    $coderPort = 1234
+    $lmPort = 1234
+    if ($primaryGpu.VramGB -ge 15.0) {
+        $swarmCtx      = 262144  # 256K pool shared by 4 scouts (~10.5 GB VRAM with Q8_0 cache)
+        $swarmParallel = 4
+        $scoutCtx      = 65536   # Per-scout context slot (262144 / 4)
+        $useQ8Kv       = $true
+        $kvCacheMode   = "q8_0"
+    } else {
+        $swarmCtx      = 65536   # 64K pool shared by 2 scouts (~6.5 GB VRAM on 8-15 GB GPUs)
+        $swarmParallel = 2
+        $scoutCtx      = 32768
+        $useQ8Kv       = $true
+        $kvCacheMode   = "q8_0"
+    }
+    $ttlSec = 3600
 
-    Write-Host "--- Finding or downloading the models ---" -ForegroundColor Cyan
+    Write-Host "--- Finding or downloading Qwen3.5 4B ---" -ForegroundColor Cyan
     $downloaded = Get-LmsModelList
 
     $swarmKey = Select-ModelKey -Models $downloaded -RoleName "the scout model (Qwen3.5 4B)" -Pattern "qwen.*3\.?5.*4b|qwen3\.5-4b"
@@ -895,41 +916,13 @@ try {
         }
     }
 
-    $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2.5 27B)" -Pattern "bonsai.*2\.5"
-    while ([string]::IsNullOrWhiteSpace($coderKey)) {
-        Write-Info "Downloading the coder model, Ternary Bonsai 2.5 27B (about 8 GB). Dots mean it is still working..."
-        $null = Invoke-LmsQuiet -Arguments @("get", "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF@Q2_0", "-y") -LogPrefix "lms-get-coder" -TimeoutSeconds 900 -ShowDots
-        $downloaded = Get-LmsModelList
-        $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model (Ternary Bonsai 2.5 27B)" -Pattern "bonsai.*2\.5"
-        if ([string]::IsNullOrWhiteSpace($coderKey)) {
-            Write-Host ""
-            Write-Warn "The automatic download did not finish, so please download it yourself."
-            Write-Host "  In LM Studio, open the Discover tab (magnifying glass) and search for 'Ternary Bonsai 2.5 27B'." -ForegroundColor Yellow
-            Write-Host "  Download the Q2_0 version (not PQ2_0, PTQ1_0 or any marked mtp)." -ForegroundColor Yellow
-            Write-Host "  (Advanced: to run the coder in your own PrismML llama-server on port 1235, type PLANB instead.)" -ForegroundColor DarkGray
-            $ans = Read-Host "Press [Enter] when the download has finished"
-            if ($ans -match "^(?i)planb") {
-                $coderMode = "standalone"
-                $coderPort = 1235
-                $coderKey  = "local-coder"
-                break
-            }
-            $downloaded = Get-LmsModelList
-            $coderKey = Select-ModelKey -Models $downloaded -RoleName "the coder model" -Pattern "bonsai|qwen.*9b|gemma.*12b"
-        }
-    }
-
     Write-Host ""
-    Write-Ok "Scout model: $swarmKey"
-    Write-Ok "Coder model: $(if ($coderMode -eq 'lmstudio') { $coderKey } else { 'your own llama-server' })"
+    Write-Ok "Scout model: $swarmKey ($($swarmCtx / 1024)K pool / $swarmParallel parallel @ $($scoutCtx / 1024)K each, $kvCacheMode KV cache)"
     Write-Host ""
     Write-Host "--- Saving memory and speed settings ---" -ForegroundColor Cyan
-    $settingsSaved = Set-ModelLoadSettings -ModelKey $swarmKey -ContextLength $swarmCtx -Parallel 4
-    if ($settingsSaved -and $coderMode -eq "lmstudio") {
-        $settingsSaved = Set-ModelLoadSettings -ModelKey $coderKey -ContextLength $coderCtx -Parallel 1 -ThinkingTokens $coderThink
-    }
+    $settingsSaved = Set-ModelLoadSettings -ModelKey $swarmKey -ContextLength $swarmCtx -Parallel $swarmParallel -UseQ8Kv $useQ8Kv
     if ($settingsSaved) {
-        Write-Ok "Saved in LM Studio. These settings let both models fit in graphics memory together."
+        Write-Ok "Saved in LM Studio (BOM-free UTF-8)."
     } else {
         Show-BionicReminderIfNeeded -Context "changing the settings below"
         Write-Warn "Setup could not save these settings for you, so please set them by hand."
@@ -940,26 +933,15 @@ try {
         Write-Host "    2. Set:  Context Length              = $swarmCtx" -ForegroundColor Gray
         Write-Host "             GPU Offload                 = Max" -ForegroundColor Gray
         Write-Host "             Flash Attention             = ON" -ForegroundColor Gray
-        Write-Host "             Max Concurrent Predictions  = 4" -ForegroundColor Gray
+        Write-Host "             Max Concurrent Predictions  = $swarmParallel" -ForegroundColor Gray
         Write-Host "             Unified KV Cache            = ON" -ForegroundColor Gray
         Write-Host "             K and V Cache Quantization  = ON, both Q8_0" -ForegroundColor Gray
-        if ($coderMode -eq "lmstudio") {
-            Write-Host ""
-            Write-Host "  Coder model: $coderKey" -ForegroundColor White
-            Write-Host "    1. Click the gear icon on its row, then the 'Load' tab." -ForegroundColor Gray
-            Write-Host "    2. Set:  Context Length              = $coderCtx" -ForegroundColor Gray
-            Write-Host "             GPU Offload                 = Max" -ForegroundColor Gray
-            Write-Host "             Flash Attention             = ON" -ForegroundColor Gray
-            Write-Host "             Max Concurrent Predictions  = 1" -ForegroundColor Gray
-            Write-Host "             K and V Cache Quantization  = ON, both Q8_0" -ForegroundColor Gray
-            Write-Host "    3. Open the 'Inference' tab, then Reasoning. Turn on the token budget and set it to $coderThink." -ForegroundColor Gray
-        }
         Pause-ForUser "When those settings are saved in LM Studio, press [Enter]"
     }
 
     Write-Host ""
-    Write-Host "--- Starting the models ---" -ForegroundColor Cyan
-    Write-Info "Starting LM Studio's local server, so other apps on this PC can use the models..."
+    Write-Host "--- Starting LM Studio server and warming scouts ---" -ForegroundColor Cyan
+    Write-Info "Starting LM Studio's local server..."
     $null = Invoke-LmsQuiet -Arguments @("server", "start", "--port", "$lmPort") -LogPrefix "lms-server" -TimeoutSeconds 20
     while (-not (Wait-LmsServer -Port $lmPort)) {
         Write-Err "LM Studio's server is not answering (port $lmPort)."
@@ -969,273 +951,174 @@ try {
     }
     Write-Ok "The server is running."
 
-    Write-Info "Unloading any models LM Studio already has open, to make room..."
     $null = Invoke-LmsQuiet -Arguments @("unload", "--all") -LogPrefix "lms-unload" -TimeoutSeconds 30
 
-    # Cards with 20 GB+ have room for the vision files
-    if ($primaryGpu.VramGB -lt 20) {
-        Disable-ModelVision -ModelKeys @($swarmKey, $coderKey)
+    if ($primaryGpu.VramGB -lt 12) {
+        Disable-ModelVision -ModelKeys @($swarmKey)
     }
 
-    Write-Host -NoNewline "[INFO] Loading the scout model (shown as 'local-swarm' in LM Studio) " -ForegroundColor Gray
-    $load1 = Invoke-LmsQuiet -Arguments @("load", $swarmKey, "--identifier", "local-swarm", "--context-length", "$swarmCtx", "--parallel", "4", "--gpu", "max", "--ttl", "$ttlSec") -LogPrefix "lms-load-swarm" -TimeoutSeconds 180 -ShowDots
-    if ($load1.ExitCode -ne 0) {
-        Write-Err "LM Studio could not load the scout model (code $($load1.ExitCode)). Close games and other heavy apps, then run setup again."
-        Write-Host "  LM Studio said:" -ForegroundColor DarkGray
-        foreach ($l in ($load1.FilteredOutput | Select-Object -Last 6)) { Write-Host "  $l" -ForegroundColor DarkGray }
-        Write-Info "Full details: $($load1.RawLog)"
-        exit 1
-    }
-    Write-Ok "Scout model loaded."
-
-    if ($coderMode -eq "lmstudio") {
-        Write-Host -NoNewline "[INFO] Loading the coder model (shown as 'local-coder' in LM Studio) " -ForegroundColor Gray
-        $load2 = Invoke-LmsQuiet -Arguments @("load", $coderKey, "--identifier", "local-coder", "--context-length", "$coderCtx", "--parallel", "1", "--gpu", "max", "--ttl", "$ttlSec") -LogPrefix "lms-load-coder" -TimeoutSeconds 240 -ShowDots
-        if ($load2.ExitCode -ne 0) {
-            Write-Err "LM Studio could not load the coder model (code $($load2.ExitCode)). Close games and other heavy apps, then run setup again."
-            Write-Host "  LM Studio said:" -ForegroundColor DarkGray
-            foreach ($l in ($load2.FilteredOutput | Select-Object -Last 6)) { Write-Host "  $l" -ForegroundColor DarkGray }
-            Write-Info "Full details: $($load2.RawLog)"
-            exit 1
-        }
-        Write-Ok "Coder model loaded."
-    } else {
-        Pause-ForUser "Start your PrismML llama-server on port $coderPort, then press [Enter] to test it"
+    Write-Info "Warming scout model '$swarmKey'..."
+    try {
+        $warmBody = @{
+            model            = $swarmKey
+            temperature      = 0.1
+            max_tokens       = 16
+            reasoning_effort = "none"
+            messages         = @(@{ role = "user"; content = "Reply: OK" })
+        } | ConvertTo-Json -Depth 5
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/chat/completions" -Method Post -ContentType "application/json" -Body $warmBody -TimeoutSec 120
+        Write-Ok "Scout model warmed and ready."
+    } catch {
+        Write-Warn "Scout warm-up failed ($($_.Exception.Message)). Step 5 will test loading directly."
     }
 
     # =========================================================================
-    Write-Step -Number 5 -Title "TEST THE LOCAL MODELS" `
-        -What "Making sure both models answer, the coder can use tools, and everything fits in your",
-              "graphics memory. The coder thinks before it answers, so its tests can take a minute or two." `
+    Write-Step -Number 5 -Title "TEST THE SCOUT MODEL" `
+        -What "Making sure $swarmParallel parallel scouts answer cleanly and fit in graphics memory." `
         -You  "Nothing, unless a test fails."
 
     $phase0Passed = $false
     while (-not $phase0Passed) {
         $swarmOk = $false
-        $coderCoherent = $false
-        $coderToolOk = $false
         $vramSpill = $false
 
-        Write-Info "Checking that both models are loaded..."
+        Write-Info "Checking that LM Studio sees $swarmKey..."
         $exposed = @()
         try {
-            $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/models" -TimeoutSec 10
+            $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/api/v0/models" -TimeoutSec 10
             $exposed = @($mResp.data | ForEach-Object { $_.id })
-            foreach ($name in @("local-swarm", "local-coder")) {
-                if ($name -eq "local-coder" -and $coderMode -ne "lmstudio") { continue }
-                if ($exposed -contains $name) { Write-Ok "$name is loaded." } else { Write-Warn "$name is not loaded." }
-            }
         } catch {
-            Write-Err "LM Studio is not answering on port $lmPort. Make sure it is open and its server is running."
+            try {
+                $mResp = Invoke-RestMethod -Uri "http://127.0.0.1:$lmPort/v1/models" -TimeoutSec 10
+                $exposed = @($mResp.data | ForEach-Object { $_.id })
+            } catch {
+                Write-Err "LM Studio is not answering on port $lmPort. Make sure it is open and its server is running."
+            }
         }
+        if ($exposed -contains $swarmKey) { Write-Ok "$swarmKey is available." } else { Write-Warn "$swarmKey was not listed by LM Studio." }
 
-        Write-Info "Test 1 of 4: asking four scouts to answer at the same time..."
+        Write-Info "Test 1 of 2: asking $swarmParallel scouts to answer at the same time ($($scoutCtx / 1024)K slot each)..."
         try {
             $jobs = @()
-            for ($i = 1; $i -le 4; $i++) {
+            for ($i = 1; $i -le $swarmParallel; $i++) {
                 $jobs += Start-Job -ScriptBlock {
-                    param($port, $idx)
+                    param($port, $idx, $modelId)
                     $body = @{
-                        model       = "local-swarm"
-                        temperature = 0.1
-                        max_tokens  = 128
-                        messages    = @(@{ role = "user"; content = "Scout $idx check-in. Reply with exactly: SCOUT_${idx}_OK" })
+                        model            = $modelId
+                        temperature      = 0.1
+                        max_tokens       = 64
+                        reasoning_effort = "none"
+                        messages         = @(@{ role = "user"; content = "Scout $idx check-in. Reply with exactly: SCOUT_${idx}_OK" })
                     } | ConvertTo-Json -Depth 5
-                    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
+                    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 90
                     return $r.choices[0].message.content
-                } -ArgumentList $lmPort, $i
+                } -ArgumentList $lmPort, $i, $swarmKey
             }
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            $results = @($jobs | Wait-Job -Timeout 90 | Receive-Job)
+            $results = @($jobs | Wait-Job -Timeout 120 | Receive-Job)
             $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
             $ErrorActionPreference = $prevEap
 
-            if ($results.Count -eq 4) {
+            if ($results.Count -eq $swarmParallel) {
                 $swarmOk = $true
-                Write-Ok "All four scouts answered."
+                Write-Ok "All $swarmParallel scouts answered."
             } else {
-                Write-Warn "Only $($results.Count) of 4 scouts answered."
+                Write-Warn "Only $($results.Count) of $swarmParallel scouts answered."
             }
         } catch {
             Write-Warn "The scout test failed: $($_.Exception.Message)"
         }
 
-        $coderUrl = if ($coderMode -eq "lmstudio") { "http://127.0.0.1:$lmPort/v1/chat/completions" } else { "http://127.0.0.1:$coderPort/v1/chat/completions" }
-        Write-Info "Test 2 of 4: asking the coder to write a one-line function..."
-        try {
-            $swC = [System.Diagnostics.Stopwatch]::StartNew()
-            $bodyCoh = @{
-                model       = "local-coder"
-                temperature = 0.0
-                max_tokens  = 4096   # room for the thinking cap plus the answer
-                messages    = @(@{ role = "user"; content = "Write a 1-line Python function add(a, b) that returns a + b. No extra commentary." })
-            } | ConvertTo-Json -Depth 5
-            $rCoh = Invoke-RestMethod -Uri $coderUrl -Method Post -ContentType "application/json" -Body $bodyCoh -TimeoutSec 120
-            $swC.Stop()
-            $cohChoice = $rCoh.choices[0]
-            $cohText = if ($cohChoice.message.content) { ($cohChoice.message.content).Trim() } else { "" }
-            Write-Host "  The coder answered in $([math]::Round($swC.Elapsed.TotalSeconds, 1)) seconds: $cohText" -ForegroundColor White
-            if ($cohText -match "def\s+add" -and $cohText -match "return") {
-                $coderCoherent = $true
-                Write-Ok "The coder's answer is correct."
-            } elseif ($cohChoice.finish_reason -eq "length" -and ($cohText -match "def\s+add" -or $cohChoice.message.reasoning_content)) {
-                Write-Warn "The coder ran out of room while thinking and did not finish its answer."
-                Write-Host "  In LM Studio, open Library, My Models, the coder's gear icon, Inference, then Reasoning." -ForegroundColor Yellow
-                Write-Host "  Set the token budget to $coderThink." -ForegroundColor Yellow
-            } else {
-                Write-Err "The coder's answer was wrong or garbled. LM Studio's runtime may be out of date: see step 3, setting 3."
-            }
-        } catch {
-            Write-Err "The coder did not answer: $($_.Exception.Message)"
-        }
-
-        Write-Info "Test 3 of 4: checking that the coder can use tools, which it needs to edit files..."
-        try {
-            $bodyTool = @{
-                model       = "local-coder"
-                temperature = 0.0
-                max_tokens  = 4096   # room for the thinking cap plus the answer
-                messages    = @(
-                    @{ role = "system"; content = "You are a concise coding agent. Immediately invoke the edit_file tool without lengthy prose." },
-                    @{ role = "user"; content = "Update src/config.ts to set timeoutMs to 5000 using edit_file." }
-                )
-                tools       = @(
-                    @{
-                        type     = "function"
-                        function = @{
-                            name        = "edit_file"
-                            description = "Apply a scoped edit to a file"
-                            parameters  = @{
-                                type       = "object"
-                                properties = @{
-                                    path    = @{ type = "string" }
-                                    summary = @{ type = "string" }
-                                }
-                                required   = @("path", "summary")
-                            }
-                        }
-                    }
-                )
-                tool_choice = "auto"
-            } | ConvertTo-Json -Depth 10
-            $rTool = Invoke-RestMethod -Uri $coderUrl -Method Post -ContentType "application/json" -Body $bodyTool -TimeoutSec 120
-            $tChoice = $rTool.choices[0]
-            $tMsg = $tChoice.message
-            if ($tMsg.tool_calls -and $tMsg.tool_calls.Count -gt 0) {
-                $coderToolOk = $true
-                Write-Ok "The coder can use tools."
-            } elseif ($tChoice.finish_reason -eq "length") {
-                Write-Warn "The coder ran out of room while thinking. In this model's Inference tab in LM Studio, set the reasoning token budget to $coderThink."
-            } else {
-                Write-Warn "The coder replied with text instead of using the tool: $($tMsg.content)"
-            }
-        } catch {
-            Write-Warn "The tool test failed: $($_.Exception.Message)"
-        }
-
-        Write-Info "Test 4 of 4: checking graphics memory..."
+        Write-Info "Test 2 of 2: checking graphics memory..."
         try {
             $dedGB = [math]::Round((((Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
             $shrGB = [math]::Round((((Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop).CounterSamples | Measure-Object -Property CookedValue -Maximum).Maximum / 1GB), 2)
             Write-Info "In use: $dedGB of $($primaryGpu.VramGB) GB graphics memory, plus $shrGB GB of slower shared memory."
             if ($shrGB -gt 1.5) {
                 $vramSpill = $true
-                Write-Warn "Your graphics memory is full, so Windows is using slower shared memory. The models will work, but slowly."
-                Write-Host "  To fix it, close games and other heavy apps, then choose Stop and Start in the HybridAI Control Panel." -ForegroundColor Yellow
+                Write-Warn "Your graphics memory is full, so Windows is using slower shared memory. Close heavy apps, then choose Stop and Start."
             } else {
-                Write-Ok "Both models fit. A little shared memory is normal."
+                Write-Ok "Scouts fit cleanly in graphics memory. A little shared memory is normal."
             }
         } catch {
-            Write-Info "Windows did not report memory use. To check it yourself, open Task Manager, Performance, GPU: 'Dedicated GPU memory' should stay below about 14.5 GB."
+            Write-Info "Windows did not report memory use. Check Task Manager, Performance, GPU."
         }
 
-        if ($swarmOk -and $coderCoherent -and $coderToolOk) {
+        if ($swarmOk) {
             if ($vramSpill) {
-                Write-Warn "Both models work, but they will be slow until some graphics memory is freed (see above)."
-                $setupIssues += "Graphics memory is full, so the local models will be slow. Close heavy apps, then choose Stop and Start in the Control Panel."
+                Write-Warn "Scouts answered, but graphics memory is full (see above)."
+                $setupIssues += "Graphics memory is full, so scouts may run slowly. Close heavy apps, then choose Stop and Start in the Control Panel."
             } else {
-                Write-Ok "All four tests passed."
+                Write-Ok "Both tests passed."
             }
             $phase0Passed = $true
         } else {
             Write-Host ""
-            Write-Warn "At least one test did not pass. The messages above say which one."
+            Write-Warn "The scout test did not pass."
             Write-Host "What would you like to do?" -ForegroundColor Yellow
             Write-Host "  [1] Fix it in LM Studio and test again (recommended)"
-            Write-Host "  [2] Run the coder in your own PrismML llama-server instead of LM Studio (advanced)"
-            Write-Host "  [3] Use a different coder model you have downloaded, such as Qwen3.5 9B or Gemma 4 12B"
-            Write-Host "  [4] Continue anyway (the local models may not work)"
-            $choice = Read-Host "Type 1, 2, 3 or 4 (press Enter for 1)"
-            switch ($choice) {
-                "2" {
-                    $coderMode = "standalone"
-                    $coderPort = 1235
-                    $coderKey  = "local-coder"
-                    $null = Invoke-LmsQuiet -Arguments @("unload", "local-coder") -LogPrefix "lms-unload" -TimeoutSeconds 30
-                    Pause-ForUser "Start your PrismML llama-server on port 1235, then press [Enter] to test it"
-                }
-                "3" {
-                    $coderMode = "lmstudio"
-                    $coderPort = $lmPort
-                    $null = Invoke-LmsQuiet -Arguments @("unload", "local-coder") -LogPrefix "lms-unload" -TimeoutSeconds 30
-                    $downloaded = Get-LmsModelList
-                    $newKey = Select-ModelKey -Models $downloaded -RoleName "the replacement coder model" -Pattern "qwen.*9b|gemma.*12b|bonsai"
-                    if ($newKey) {
-                        $coderKey = $newKey
-                        if ($primaryGpu.VramGB -lt 20) { Disable-ModelVision -ModelKeys @($coderKey) }
-                        $null = Set-ModelLoadSettings -ModelKey $coderKey -ContextLength $coderCtx -Parallel 1 -ThinkingTokens $coderThink
-                        $null = Invoke-LmsQuiet -Arguments @("load", $coderKey, "--identifier", "local-coder", "--context-length", "$coderCtx", "--parallel", "1", "--gpu", "max", "--ttl", "$ttlSec") -LogPrefix "lms-load-fallback" -TimeoutSeconds 240 -ShowDots
-                    }
-                }
-                "4" {
-                    $phase0Passed = $true
-                    $setupIssues += "The local model tests in step 5 did not all pass. Fix LM Studio, then run setup again."
-                }
-                default {
-                    Show-BionicReminderIfNeeded -Context "changing settings"
-                    Pause-ForUser "Make your changes in LM Studio, then press [Enter] to test again"
-                }
+            Write-Host "  [2] Continue anyway (local scouts may not work)"
+            $choice = Read-Host "Type 1 or 2 (press Enter for 1)"
+            if ($choice -eq "2") {
+                $phase0Passed = $true
+                $setupIssues += "The scout test in step 5 did not pass. Fix LM Studio, then run setup again."
+            } else {
+                Show-BionicReminderIfNeeded -Context "changing settings"
+                Pause-ForUser "Make your changes in LM Studio, then press [Enter] to test again"
             }
         }
     }
 
     # =========================================================================
     Write-Step -Number 6 -Title "CONNECT EVERYTHING" `
-        -What "Telling OpenCode about the two models, and adding rules that teach your main AI when to",
-              "hand work to them. The rules apply to every project on this PC. Rules you wrote yourself",
-              "are kept. Your OpenCode settings file is replaced, and a backup is saved next to it." `
+        -What "Telling OpenCode about the scout model, and adding rules that teach your main AI when",
+              "to send searches, logs, and tests to local scouts. Rules you wrote yourself are kept.",
+              "Your OpenCode settings file is replaced, and a backup is saved next to it." `
         -You  "Nothing."
 
     $ocDir = Join-Path $env:USERPROFILE ".config\opencode"
     New-Item -ItemType Directory -Force -Path $ocDir | Out-Null
 
-    $coderProviderRef = if ($coderMode -eq "lmstudio") { "lmstudio/local-coder" } else { "bonsai-standalone/local-coder" }
+    $swarmProviderRef = "lmstudio/$swarmKey"
 
-    # OpenCode lists LM Studio models by their base key only (e.g. qwen3.5-4b), so the
-    # local-swarm / local-coder identifiers must be declared or every subagent fails with
-    # "Model unavailable". Limits match the loaded context; the default guess is 200K.
-    # Sampling goes here because OpenCode 2 does not send the values set in an agent file.
-    # Scouts answer as well without thinking and ~5x faster; the coder and reviewer need it.
     $swarmModelDef = [ordered]@{
+        name  = "Qwen3.5 4B (Swarm Scout)"
+        limit = [ordered]@{ context = $scoutCtx; output = 4096 }
+        body  = [ordered]@{ temperature = 0.1; reasoning_effort = "none" }
+    }
+    $swarmAliasDef = [ordered]@{
         name  = "Local Swarm ($swarmKey)"
         limit = [ordered]@{ context = $scoutCtx; output = 4096 }
         body  = [ordered]@{ temperature = 0.1; reasoning_effort = "none" }
     }
-    $coderModelDef = [ordered]@{
-        name  = "Local Coder ($coderKey)"
-        limit = [ordered]@{ context = $coderCtx; output = 6144 }
-        body  = [ordered]@{ temperature = 0.6 }   # 0.1 makes it repeat the same command
-    }
 
-    # T3 Code runs every delegated task on OpenCode's default "build" agent. These extras take
-    # up more than half of its starting prompt and the local models do not use them.
+    # T3 Code injects session-level allow rules, so top-level policies are required to strip
+    # T3 MCP tools, skills, and unused tools from OpenCode's starting prompt.
     $buildDeny = @(foreach ($action in @("execute", "generate_image", "generate_video", "classify", "automation*", "opencode*", "skill")) {
         [ordered]@{ action = $action; resource = "*"; effect = "deny" }
     })
+    $ocPolicies = @(
+        [ordered]@{ action = "mcp.use";       resource = "t3-code-*";        effect = "deny" },
+        [ordered]@{ action = "mcp.use";       resource = "t3u-*";            effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "execute*";         effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "generate_image*";  effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "generate_video*";  effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "classify*";        effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "automation*";      effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "opencode*";        effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "browser*";         effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "skill*";           effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "webfetch*";        effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "question*";        effect = "deny" },
+        [ordered]@{ action = "tool.use";      resource = "subagent*";        effect = "deny" },
+        [ordered]@{ action = "skill.use";     resource = "*";                effect = "deny" },
+        [ordered]@{ action = "websearch.use"; resource = "*";                effect = "deny" }
+    )
 
-    $lmModels = [ordered]@{ "local-swarm" = $swarmModelDef }
-    if ($coderMode -eq "lmstudio") { $lmModels["local-coder"] = $coderModelDef }
+    $lmModels = [ordered]@{}
+    $lmModels[$swarmKey] = $swarmModelDef
+    $lmModels["local-swarm"] = $swarmAliasDef
 
     $providersBlock = [ordered]@{
         lmstudio = [ordered]@{
@@ -1245,34 +1128,40 @@ try {
             models   = $lmModels
         }
     }
-    if ($coderMode -ne "lmstudio") {
-        $providersBlock["bonsai-standalone"] = [ordered]@{
-            name     = "Bonsai (standalone llama-server)"
-            package  = "@opencode/ai/providers/openai-compatible"
-            settings = [ordered]@{
-                baseURL = "http://127.0.0.1:$coderPort/v1"
-            }
-            models   = [ordered]@{ "local-coder" = $coderModelDef }
-        }
-    }
 
     $ocConfigObj = [ordered]@{
-        '$schema'   = "https://opencode.ai/config.json"
-        small_model = "lmstudio/local-swarm"
-        providers   = $providersBlock
-        compaction  = [ordered]@{
-            auto   = $true
-            # Must stay well below the 16K window, or compaction cannot free any room
-            keep   = [ordered]@{ tokens = 4000 }
-            buffer = "20%"
+        '$schema'    = "https://opencode.ai/config.json"
+        experimental = [ordered]@{
+            codemode_vm     = $false
+            full_codemode   = $false
+            codemode_repl   = $false
+            codemode_agents = $false
         }
-        agents      = [ordered]@{
-            build           = [ordered]@{ permissions = $buildDeny }
-            compaction      = [ordered]@{ model = "lmstudio/local-swarm" }
-            "swarm-scout"   = [ordered]@{ model = "lmstudio/local-swarm" }
-            "test-triage"   = [ordered]@{ model = "lmstudio/local-swarm" }
-            "local-coder"   = [ordered]@{ model = $coderProviderRef }
-            "diff-reviewer" = [ordered]@{ model = $coderProviderRef }
+        tools        = [ordered]@{
+            execute        = $false
+            generate_image = $false
+            generate_video = $false
+            classify       = $false
+            browser        = $false
+            question       = $false
+            subagent       = $false
+            webfetch       = $false
+            skill          = $false
+        }
+        providers    = $providersBlock
+        policies     = $ocPolicies
+        compaction   = [ordered]@{
+            auto   = $false
+            keep   = [ordered]@{ tokens = 6000 }
+            buffer = "5%"
+        }
+        agents       = [ordered]@{
+            build         = [ordered]@{
+                steps       = 25
+                permissions = $buildDeny
+            }
+            "swarm-scout" = [ordered]@{ model = $swarmProviderRef }
+            "test-triage" = [ordered]@{ model = $swarmProviderRef }
         }
     }
 
@@ -1283,7 +1172,7 @@ try {
         Write-Info "Your old OpenCode settings were replaced. Backup: $bak"
     }
     Write-Utf8NoBom -Path $ocConfigPath -Content ($ocConfigObj | ConvertTo-Json -Depth 8)
-    Write-Ok "OpenCode is set up to use both models."
+    Write-Ok "OpenCode is set up to use the scout model."
 
     foreach ($sub in @("rules", "agents", "templates")) {
         $srcSub = Join-Path $packageRootDir $sub
@@ -1304,33 +1193,33 @@ try {
 
     Write-Info "Adding the AI rules..."
     $syncScriptInstalled = Join-Path $scriptsInstallDir "sync-ai-rules.ps1"
-    Invoke-ChildScript -Path $syncScriptInstalled -Arguments @("-RepoUrl", $RulesRepoUrl, "-CoderProviderRef", $coderProviderRef)
+    Invoke-ChildScript -Path $syncScriptInstalled -Arguments @("-RepoUrl", $RulesRepoUrl, "-SwarmProviderRef", $swarmProviderRef)
     if ($script:ChildExitCode -ne 0) {
         Write-Err "Some AI rules could not be added (code $($script:ChildExitCode)). See the message above."
         $setupIssues += "Some AI rules were not added. Choose [5] Sync AI Rules in the Control Panel to try again."
     }
 
-    if (Get-Command opencode -ErrorAction SilentlyContinue) {
-        Write-Info "Checking that OpenCode can see both models..."
-        $null = Invoke-NativeSafe -FilePath "opencode" -Arguments @("reload")
-        $ocRes = Invoke-NativeSafe -FilePath "opencode" -Arguments @("models")
-        foreach ($ref in @("lmstudio/local-swarm", $coderProviderRef)) {
-            if (@($ocRes.Output | ForEach-Object { $_.Trim() }) -contains $ref) {
-                Write-Ok "OpenCode can see $ref."
-            } else {
-                Write-Err "OpenCode cannot see $ref, so it cannot use that model."
-                $setupIssues += "OpenCode cannot see $ref. Make sure LM Studio is running, then run setup again."
-            }
+    $ocExe = Get-Command opencode.cmd -ErrorAction SilentlyContinue
+    if (-not $ocExe) { $ocExe = Get-Command opencode -ErrorAction SilentlyContinue }
+    if ($ocExe) {
+        Write-Info "Checking that OpenCode can see the scout model..."
+        $null = Invoke-NativeSafe -FilePath $ocExe.Source -Arguments @("reload")
+        $ocRes = Invoke-NativeSafe -FilePath $ocExe.Source -Arguments @("models")
+        if (@($ocRes.Output | ForEach-Object { $_.Trim() }) -contains $swarmProviderRef) {
+            Write-Ok "OpenCode can see $swarmProviderRef."
+        } else {
+            Write-Err "OpenCode cannot see $swarmProviderRef, so scouts cannot run."
+            $setupIssues += "OpenCode cannot see $swarmProviderRef. Make sure LM Studio is running, then run setup again."
         }
     } else {
-        Write-Err "OpenCode is not installed, so the scouts and the coder cannot work."
+        Write-Err "OpenCode is not installed, so the scouts cannot work."
         $setupIssues += "OpenCode is missing. Install it from https://opencode.ai, then run setup again."
     }
 
     # =========================================================================
     Write-Step -Number 7 -Title "SIGN IN TO T3 CODE" `
         -What "T3 Code is the app you will work in. Setup opens it for you." `
-        -You  "Sign in to $overseer and change two settings in T3 Code, listed below."
+        -You  "Sign in to $overseer and enable OpenCode in T3 Code, listed below."
 
     $t3Exe = $t3ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($t3Exe) {
@@ -1351,19 +1240,19 @@ try {
         Write-Host "       Under Providers, sign in with your Google account (it may be listed as Antigravity)." -ForegroundColor Gray
     }
     Write-Host ""
-    Write-Host "  2. Turn on the local models" -ForegroundColor White
+    Write-Host "  2. Turn on the local scout model" -ForegroundColor White
     Write-Host "       Under Providers, turn on OpenCode, then click 'Refresh provider status'." -ForegroundColor Gray
     Write-Host "       $overseer and OpenCode should both show as connected." -ForegroundColor Gray
     Write-Host ""
-    Write-Host "  3. Let a local model write chat titles and commit messages" -ForegroundColor White
+    Write-Host "  3. Optional: let local scouts write chat titles and commit messages" -ForegroundColor White
     Write-Host "       This saves a little of your $overseer limit. Under Threads, find 'Text generation model':" -ForegroundColor Gray
     Write-Host "         Endpoint: http://127.0.0.1:$lmPort/v1" -ForegroundColor Gray
-    Write-Host "         Model ID: local-swarm" -ForegroundColor Gray
+    Write-Host "         Model ID: $swarmKey" -ForegroundColor Gray
     Pause-ForUser "When you are signed in and both show as connected, press [Enter]"
 
     # =========================================================================
     Write-Step -Number 8 -Title "FINISHING TOUCHES" `
-        -What "Installing the HybridAI Control Panel, a small menu that starts and stops the models." `
+        -What "Installing the HybridAI Control Panel, a small menu that starts and stops the scouts." `
         -You  "Answer three yes/no questions. Press Enter for the suggested answer."
 
     $stateObj = [ordered]@{
@@ -1377,10 +1266,9 @@ try {
         lmStudioPort     = $lmPort
         swarmModelKey    = $swarmKey
         swarmCtx         = $swarmCtx
-        coderMode        = $coderMode
-        coderPort        = $coderPort
-        coderModelKey    = $coderKey
-        coderCtx         = $coderCtx
+        swarmParallel    = $swarmParallel
+        scoutCtx         = $scoutCtx
+        kvCacheMode      = $kvCacheMode
         ttlSeconds       = $ttlSec
     }
     $statePath = Join-Path $stackHome "stack-state.json"
@@ -1429,7 +1317,7 @@ try {
 
     # =========================================================================
     Write-Step -Number 9 -Title "FINAL CHECK" `
-        -What "Checking the whole setup once more: apps, graphics memory, AI rules and both models." `
+        -What "Checking the whole setup once more: apps, graphics memory, AI rules and scouts." `
         -You  "Nothing. This can take a minute or two."
 
     $gitVer    = if (Get-Command git -ErrorAction SilentlyContinue)      { (Invoke-NativeSafe "git" @("--version")).Output | Select-Object -First 1 } else { "N/A" }
@@ -1456,9 +1344,8 @@ issues, update this snapshot once stable, then freeze app updates for ~6 months.
 | Node.js | $nodeVer |
 | LM Studio CLI (lms) | $lmsVer |
 | OpenCode CLI | $ocVer |
-| Tier 1 (local-swarm) | $swarmKey (ctx=$swarmCtx, ttl=${ttlSec}s) |
-| Tier 2 (local-coder) | $coderKey (mode=$coderMode, port=$coderPort, ctx=$coderCtx, ttl=${ttlSec}s) |
-| Tier 3 (Overseer) | $overseerDetail |
+| Tier 1 (Scouts) | $swarmKey (ctx=$swarmCtx, parallel=$swarmParallel, slot=$scoutCtx, kv=$kvCacheMode, ttl=${ttlSec}s) |
+| Tier 2 (Main AI) | $overseerDetail |
 | Global Rules Repo | $RulesRepoUrl |
 "@
 
@@ -1486,9 +1373,7 @@ issues, update this snapshot once stable, then freeze app updates for ~6 months.
     Write-Host "TRY IT:" -ForegroundColor Cyan
     Write-Host "  1. Open a project in T3 Code and start a new $overseer thread." -ForegroundColor White
     Write-Host "  2. To try the scouts, paste this:" -ForegroundColor White
-    Write-Host "       Use a local scout (OpenCode, model lmstudio/local-swarm) to list the main files in this project." -ForegroundColor Green
-    Write-Host "  3. To try the coder, paste this and fill in the blanks:" -ForegroundColor White
-    Write-Host "       Use the local coder (OpenCode, model $coderProviderRef) to change ___ in the file ___." -ForegroundColor Green
+    Write-Host "       Use a local scout (OpenCode, model $swarmProviderRef) to list the main files in this project." -ForegroundColor Green
     Write-Host ""
     Write-Host "EVERY DAY:" -ForegroundColor Cyan
     Write-Host "  Before coding   Open the HybridAI Control Panel and choose [1] Start." -ForegroundColor White

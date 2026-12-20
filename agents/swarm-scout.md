@@ -1,8 +1,8 @@
 ---
-description: Fast read-only local scout that finds things - where code lives, what calls it, what a log or file says. Give it one question and one or two files or folders. It locates and quotes; it does not judge bugs. Safe to run up to 4 in parallel.
+description: Fast read-only local scout that finds things - where code lives, what calls it, what a log or file says. Group related files into 1-4 calls and run with grep first. It locates and quotes; it does not judge bugs. Safe to run up to 4 in parallel (64K context each).
 mode: subagent
-model: lmstudio/local-swarm
-steps: 10
+model: __SWARM_MODEL__
+steps: 12
 permissions:
   - action: "*"
     resource: "*"
